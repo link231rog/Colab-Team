@@ -34,7 +34,7 @@ flowchart LR
 - **`colab-team-dashboard` (alias `colab-top`)**: Read-only Textual UI (never allocates, stops, or SSH-probes peers). Shows live CU balance, burn rate, runway, resolved `[?]` rows, progress bars, wait queue, and your own `nvidia-smi` telemetry + log tail.
 - **`colab-grab`**: Stdlib-only multi-pool grabber. Filters `eligibleGpus`, probes `G4` + `A100 --high-mem`, checks warm handoffs every 5s during backoff/cooldown, and runs `--wake-agent codex|codex-queue|claude`, redacted Slack/Feishu/DingTalk webhooks, or `--wake-cmd`.
 - **`colab-board`**: Stdlib-only `flock`-backed task board (`wait`, `claim`, `progress`, `finish`, `reap`, `sync`).
-- **Agent Skill (`SKILL.md` + `references/`)**: Rules for total-CU tier selection, preserving preinstalled `torch`/CUDA, detached `colab ssh` runs, and 10m patrols.
+- **Agent Skill (`SKILL.md` + `references/`)**: Rules for total-CU tier selection, parallel 10m `L4` pilot runs (catching data bugs and speed bottlenecks before launching full-scale jobs), preserving preinstalled `torch`/CUDA, detached `colab ssh` runs, and 10m patrols.
 
 ## Installation (Single Machine)
 
@@ -61,8 +61,9 @@ colab-team-dashboard --me             # Only your <owner> tasks
 colab-team-dashboard -s alice-sft-g4  # Pin session telemetry
 # Keys: ↑/↓ select · g probe GPU · a toggle 60s auto-probe · o owner filter · m me-only · b pin · r refresh · q quit
 
-# 2. Background grab + wakeup
-colab-grab alice-sft --max-min 120 --eta-min 90 --note "80G training"
+# 2. Background 80G+ grab + parallel 10m L4 pilot (gate full run on pilot + speedups)
+colab-grab alice-sft --max-min 120 --eta-min 90 --note "80G training" &
+colab run -s alice-sft-pilot --gpu L4 --timeout 600 train.py --pilot-steps 20
 colab-grab alice-sft --max-min 120 --eta-min 90 \
   --wake-agent codex --wake-workdir ~/my-project \
   --wake-prompt "Sync code, launch train.py detached, and patrol every 10m" \

@@ -34,7 +34,7 @@ flowchart LR
 - **`colab-team-dashboard`（别名 `colab-top`）**：Textual 只读终端看板（不执行开卡/停卡，不 SSH 探测队友机器）。查看余额、烧币速率、续航、`[?]` 归属、任务进度、排队名单及本人会话 `nvidia-smi` 指标与日志尾部。
 - **`colab-grab`**：零依赖后台抢卡器。启动过滤 `eligibleGpus`，默认并发蹲守 **80G+ 池**（`G4` + `A100 --high-mem`），支持 `--wake-agent codex|codex-queue|claude`、飞书/钉钉/Slack Webhook（日志脱敏路径令牌）及 `--wake-cmd`。
 - **`colab-board`**：零依赖共享看板与热卡交接 CLI（`flock` 锁保护）。管理排队（`wait`）、认领（`claim`）、进度（`progress`）、交接/留卡（`finish`/`reap`）与同步清理（`sync`）。
-- **Agent Skill（`SKILL.md` + `references/`）**：规范总成本选卡、保活预装 `torch`/CUDA、`colab ssh` 后台运行与 10 分钟巡检。
+- **Agent Skill（`SKILL.md` + `references/`）**：规范总成本选卡、申请高级卡时并行跑 10 分钟 `L4` 探路（排查数据问题与提速优化后再跑全量实验）、保活预装 `torch`/CUDA、`colab ssh` 后台运行与 10 分钟巡检。
 
 ## 安装（个人单机）
 
@@ -61,8 +61,9 @@ colab-team-dashboard --me             # 仅看本人任务
 colab-team-dashboard -s alice-sft-g4  # 固定查看指定会话 GPU 指标
 # 快捷键：↑/↓ 选会话 · g 采样 GPU · a 开关 60s 自动采样 · o 切换成员 · m 仅看自己 · b 固定 · r 刷新 · q 退出
 
-# 2. 后台抢卡并自动唤醒
-colab-grab alice-sft --max-min 120 --eta-min 90 --note "80G training"
+# 2. 后台抢大卡 + 并行 10 分钟 L4 探路排雷/提速（探路过关后再上全量实验）
+colab-grab alice-sft --max-min 120 --eta-min 90 --note "80G training" &
+colab run -s alice-sft-pilot --gpu L4 --timeout 600 train.py --pilot-steps 20
 colab-grab alice-sft --max-min 120 --eta-min 90 \
   --wake-agent codex --wake-workdir ~/my-project \
   --wake-prompt "上传代码，nohup 启动 train.py 并开启 10 分钟巡检" \

@@ -8,13 +8,14 @@ Rates vary (`~$0.10/CU`); check `colab usage`. Pick tiers by total cost (`CU/hr 
 | :--- | :--- | :--- | :---: | :---: | :--- |
 | **CPU** | - | 2-8 vCPU / 12.7-51 GB | ~0.1-0.2 | - | Data prep, light checks |
 | **`T4`** (`--gpu T4`) | 15 GB / 320 GB/s | 65 FP16 / 2-8 vCPU | ~1.2-1.8 | 229 / 46 | Smoke tests, tiny eval |
-| **`L4`** (`--gpu L4`) | 22.5 GB / **300 GB/s** | 121 BF16 / 12 vCPU / ~53 GB | ~2.3 | **129** *(lowest)* / 52 | <30m runs, small debug |
+| **`L4`** (`--gpu L4`) | 22.5 GB / **300 GB/s** | 121 BF16 / 12 vCPU / ~53 GB | ~2.3 | **129** *(lowest)* / 52 | 10m pre-scale pilot, <30m runs, debug |
 | **`A100`** (`--gpu A100`) | ~40 GB / 1,555 GB/s | 312 BF16 / 12 vCPU / ~83 GB | ~8.2 | **191** / 38 | Explicit <=40 GB runs |
 | **`A100` HM** (`--gpu A100 --high-mem`) | ~80 GB / 2,039 GB/s | 312 BF16 / 12 vCPU / ~167 GB | ~11.0 | **186** / 28 | Default 80G+ pool; Ampere |
 | **`G4`** (`--gpu G4`) | 96 GB / 1,597 GB/s | ~503 BF16 / 48 vCPU / ~177 GB | ~11.2 | 143 / **45** | Default 80G+ pool; FP8 |
 | **`H100`** (`--gpu H100`) | 80 GB / 3,350 GB/s | 989 BF16 / Hopper / ~230 GB | ~18-20+ | 186 / 55 | Explicit request only |
 
 - **Default 80G+ (`G4` + `A100 --high-mem`, `min_vram=75000`)**: Beats `L4` (129 GB/s/CU) on heavy jobs, often lowers total CU, and keeps handoffs >=80 GB.
+- **Parallel 10m `L4` pilot (`<owner>-<task>-pilot`)**: Whenever grabbing an 80G+ card, immediately run a `<=10m` (`~0.4 CU`) pilot on `L4`/`T4` (`colab-grab` only matches `-g4`/`-a100*`, so `-pilot` never collides) to check data shards, profile I/O + step speed, and test 1 ckpt save/resume, then `colab stop -s <owner>-<task>-pilot`. Hold full-scale runs until pilot passes and speed bottlenecks are fixed; if a fix needs `>10m` after the 80G+ card arrives, hand it off via `colab-board finish --allow-team` (if opening `L4` hits `412`, run the 10m pilot on the acquired GPU first).
 - **Overrides**: Use `--pools a100-hm` when packages lack Blackwell/CUDA 13 wheels, or `--pools g4,a100-hm,a100 --min-vram 38000` for <=40 GB. Capacity is usually best `00:00-09:00 UTC`.
 
 ## 2. Multi-Pool Grabber (`colab-grab`)
@@ -26,8 +27,9 @@ Stdlib-only [`scripts/colab_grab.py`](../scripts/colab_grab.py):
 - **Safe exit**: Retries `nvidia-smi` 3x before checking `min_vram` (empty SSH keeps VM). `SIGINT`/`SIGTERM` or timeout cancels the wait entry unless `--keep-wait`.
 
 ```bash
-# Watch 80G+ pools with ETA
-colab-grab alice-sft --max-min 120 --eta-min 90 --note "SFT run"
+# Watch 80G+ pools in background while running a 10m L4 pilot (~0.4 CU)
+colab-grab alice-sft --max-min 120 --eta-min 90 --note "SFT run" &
+colab run -s alice-sft-pilot --gpu L4 --timeout 600 train.py --pilot-steps 20
 
 # Wake Codex + Webhook (hold 10m if wake fails)
 colab-grab alice-sft --max-min 120 --eta-min 90 \

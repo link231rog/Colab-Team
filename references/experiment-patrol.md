@@ -5,7 +5,7 @@ Keep scarce GPUs alive during faults: validate before launch, patrol every ~10m,
 ## 1. Pre-Launch Checklist
 
 1. **Unbuffered log**: Set `PYTHONUNBUFFERED=1`; write timestamped steps/metrics to `/content/run.log`. Under `colab run`/`exec`, guard `sys.stdout.reconfigure()` with `hasattr(sys.stdout, "reconfigure")`, or run `python3 -u` via `colab ssh`.
-2. **Env & smoke**: Follow [`env-setup.md`](env-setup.md), then run 1 train/eval step + checkpoint save/resume locally or on CPU/`T4`.
+2. **Parallel 10m `L4` pilot (`<owner>-<task>-pilot`)**: Follow [`env-setup.md`](env-setup.md); while `colab-grab` queues for 80G+, run `<=10m` on `L4`/`T4` to catch bad data shards/shapes, profile step time (FUSE I/O vs GPU compute, `num_workers`, `.parquet` on `/content` SSD, `bf16`/`torch.compile`), and verify 1 eval + ckpt save/resume, then `colab stop -s <owner>-<task>-pilot`. Launch full-scale runs only after pilot passes and speed fixes land.
 3. **Disk & cursors**: Cap `save_total_limit` (prune local checkpoints only after remote upload succeeds) and persist step/shard cursors.
 4. **No auto-stop**: Allocate with `colab new -s <owner>-<task>` (or `colab run --keep`). Never call `runtime.unassign()` or `colab stop` in exception/`finally` blocks. Never touch peer or `[?]` sessions.
 
