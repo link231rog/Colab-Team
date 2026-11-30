@@ -478,7 +478,7 @@ def build_wake_prompt(
         f"- session: {sess}",
         f"- gpu: {gpu or '?'} (VRAM={vram_mib} MiB)",
         f"- workdir: {workdir}",
-        f"- protocol: Follow Colab-Team rules — verify `nvidia-smi`, run isolated in `/content/{task_id}`, run periodic patrols updating `colab-board progress`, and release via `colab-board finish` after verifying off-machine artifacts.",
+        f"- protocol: Follow Colab-Team rules — verify `nvidia-smi`, work isolated in `/content/{task_id}`, run a T+5m throughput/VRAM squeeze check to calibrate ETA/CU, run active 10m patrols diagnosing speed/stage bottlenecks/metrics (hot-tuning from ckpt when needed) while updating `colab-board progress`, and release via `colab-board finish` after verifying off-machine artifacts.",
     ]
     if user_prompt:
         lines.append(f"- instructions:\n{user_prompt}")

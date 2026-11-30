@@ -34,7 +34,7 @@ flowchart LR
 - **`colab-team-dashboard`（别名 `colab-top`）**：Textual 只读终端看板（不执行开卡/停卡，不 SSH 探测队友机器）。查看余额、烧币速率、续航、`[?]` 归属、任务进度、排队名单及本人会话 `nvidia-smi` 指标与日志尾部。
 - **`colab-grab`**：零依赖后台抢卡器。启动过滤 `eligibleGpus`，默认并发蹲守 **80G+ 池**（`G4` + `A100 --high-mem`），支持 `--wake-agent codex|codex-queue|claude`、飞书/钉钉/Slack Webhook（日志脱敏路径令牌）及 `--wake-cmd`。
 - **`colab-board`**：零依赖共享看板与热卡交接 CLI（`flock` 锁保护）。管理排队（`wait`）、认领（`claim`）、进度（`progress`）、交接/留卡（`finish`/`reap`）与同步清理（`sync`）。
-- **Agent Skill（`SKILL.md` + `references/`）**：规范总成本选卡、申请高级卡时并行跑 10 分钟 `L4` 探路（排查数据问题与提速优化后再跑全量实验）、保活预装 `torch`/CUDA、`colab ssh` 后台运行与 10 分钟巡检。
+- **Agent Skill（`SKILL.md` + `references/`）**：规范总成本选卡、并行 10 分钟 `L4` 探路排雷、保活预装 `torch`/CUDA、`colab ssh` 后台运行，以及 **T+5m 显存/吞吐压榨 + 10 分钟四维主动会诊巡检**（自主标定 ETA/CU、热改瓶颈并从 ckpt 原地续跑）。
 
 ## 安装（个人单机）
 
@@ -66,7 +66,7 @@ colab-grab alice-sft --max-min 120 --eta-min 90 --note "80G training" &
 colab run -s alice-sft-pilot --gpu L4 --timeout 600 train.py --pilot-steps 20
 colab-grab alice-sft --max-min 120 --eta-min 90 \
   --wake-agent codex --wake-workdir ~/my-project \
-  --wake-prompt "上传代码，nohup 启动 train.py 并开启 10 分钟巡检" \
+  --wake-prompt "上传代码，nohup 启动 train.py，5m 压榨显存/吞吐并每 10m 诊断指标与阶段瓶颈" \
   --wake-webhook "https://open.feishu.cn/open-apis/bot/v2/hook/..." \
   --on-wake-fail hold
 colab-grab alice-eval --wake-agent claude --wake-session <session_id> --wake-workdir ~/my-project

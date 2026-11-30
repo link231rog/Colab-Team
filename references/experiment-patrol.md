@@ -1,23 +1,29 @@
-# Experiment Pre-Flight & Periodic Patrols
+# Experiment Pre-Flight, Self-Calibration & Active Patrols
 
-Keep scarce GPUs alive during faults: validate before launch, patrol every ~10m, fix processes in place, and stop only after off-machine outputs verify or user confirms.
+Patrols exist to **diagnose bottlenecks, fix pipeline/stage bugs, and squeeze full GPU throughput** — never to print passive "still alive" pings. Do not assume preset budgets or ETAs; calibrate baseline speed, stage durations, and CU runway autonomously from live runs.
 
-## 1. Pre-Launch Checklist
+## 1. Pre-Launch & Autonomous Calibration
 
-1. **Unbuffered log**: Set `PYTHONUNBUFFERED=1`; write timestamped steps/metrics to `/content/run.log`. Under `colab run`/`exec`, guard `sys.stdout.reconfigure()` with `hasattr(sys.stdout, "reconfigure")`, or run `python3 -u` via `colab ssh`.
-2. **Parallel 10m `L4` pilot (`<owner>-<task>-pilot`)**: Follow [`env-setup.md`](env-setup.md); while `colab-grab` queues for 80G+, run `<=10m` on `L4`/`T4` to catch bad data shards/shapes, profile step time (FUSE I/O vs GPU compute, `num_workers`, `.parquet` on `/content` SSD, `bf16`/`torch.compile`), and verify 1 eval + ckpt save/resume, then `colab stop -s <owner>-<task>-pilot`. Launch full-scale runs only after pilot passes and speed fixes land.
-3. **Disk & cursors**: Cap `save_total_limit` (prune local checkpoints only after remote upload succeeds) and persist step/shard cursors.
-4. **No auto-stop**: Allocate with `colab new -s <owner>-<task>` (or `colab run --keep`). Never call `runtime.unassign()` or `colab stop` in exception/`finally` blocks. Never touch peer or `[?]` sessions.
+1. **Map pipeline stages & unbuffered logs**: Identify all stages (`prep -> train -> eval -> infer -> sync`), expected outputs per stage, and resume flags. Set `PYTHONUNBUFFERED=1` (guard `sys.stdout.reconfigure()` with `hasattr` under `ipykernel`) and log timestamped steps, `dt/step`, `loss`, `grad_norm`, and stage markers to `/content/run.log`.
+2. **Parallel 10m `L4` pilot (`<owner>-<task>-pilot`)**: Follow [`env-setup.md`](env-setup.md); while `colab-grab` queues for 80G+, run `<=10m` on `L4`/`T4` to catch bad data shards/shapes/masks, profile data I/O vs GPU compute, and verify 1 eval + ckpt save/resume, then `colab stop -s <owner>-<task>-pilot`. Gate full-scale launch on pilot pass + speed fixes.
+3. **Disk & cursors**: Set `save_total_limit` (delete local ckpts only after off-machine sync succeeds) and save step/shard cursors so hot-restarts lose `<2m`.
+4. **No auto-stop**: Allocate with `colab new -s <owner>-<task>` (or `colab run --keep`). Never put `runtime.unassign()` or `colab stop` in exception/`finally` blocks; never touch peer or `[?]` sessions.
 
-## 2. Detached Launch & 10m Patrol
+## 2. Detached Launch, T+5m Squeeze & 10m Active Patrol Loop
 
-Run long jobs detached (`nohup`/`tmux`) over `colab ssh` (proxy token expires at 3600s):
+Launch detached (`nohup`/`tmux`) over `colab ssh` (3600s proxy token):
 
 ```bash
 colab ssh -s <owner>-<task> -- 'nohup env PYTHONUNBUFFERED=1 python3 -u /content/<owner>-<task>/train.py > /content/run.log 2>&1 </dev/null & echo $! > /content/run.pid'
 ```
 
-Patrol every ~10m (on SSH `429`, sleep 5s or use `colab exec -s <owner>-<task> -f ...`), then update `colab-board progress`:
+### Cadence 1 — `T+5m` Hardware & Pipeline Squeeze (Mandatory First Check)
+5 minutes after full-scale launch, inspect telemetry + logs + training code:
+- **Squeeze unused VRAM & compute (iso-semantics)**: If VRAM free `>35%` (e.g. `<60 GiB` on 96 GB `G4`) or GPU util/power sags, raise `micro_batch` and lower `grad_accum` by the **same factor** (keeping global effective batch & optimization dynamics identical), increase eval batch size, tune `num_workers`/`pin_memory`/`prefetch_factor`, stage `.parquet` to `/content` SSD, and cap eval/save wall-time share to `<15%`. Save/restart immediately while sunk cost is `<5m`.
+- **Record self-calibrated baseline**: Measure steady `step/s` (or `tok/s`), VRAM/power, total steps/items per stage, and `colab usage` balance; compute real `ETA` and projected total `CU`, then update `colab-board progress`.
+
+### Cadence 2 — Every `~10m` 4-Axis Diagnosis & Hot-Fix Patrol
+Run telemetry probe (on SSH `429`, sleep 5s or use `colab exec -s <owner>-<task> -f ...`), inspect **both logs and current stage source code**, and score 4 axes:
 
 ```bash
 colab ssh -s <owner>-<task> -- bash -lc '
@@ -26,24 +32,32 @@ colab ssh -s <owner>-<task> -- bash -lc '
   echo "=== GPU ==="; nvidia-smi --query-gpu=utilization.gpu,utilization.memory,memory.used,memory.total,power.draw,temperature.gpu --format=csv,noheader
   echo "=== DISK ==="; df -h /content | tail -n 1
   echo "=== LOG FRESHNESS ==="; [ -f /content/run.log ] && stat -c "%Y %y %s bytes" /content/run.log || echo "NO_LOG"
-  echo "=== LOG TAIL ==="; [ -f /content/run.log ] && tail -n 25 /content/run.log || true
-  echo "=== ANOMALIES ==="; [ -f /content/run.log ] && grep -iE "nan|inf|traceback|out of memory|cuda error|killed|error" /content/run.log | tail -n 10 || true
+  echo "=== LOG TAIL ==="; [ -f /content/run.log ] && tail -n 40 /content/run.log || true
+  echo "=== ANOMALIES ==="; [ -f /content/run.log ] && grep -iE "nan|inf|traceback|out of memory|cuda error|killed|error|warning" /content/run.log | tail -n 12 || true
   echo "=== OOM DMESG ==="; dmesg -T 2>/dev/null | grep -iE "oom|killed process" | tail -n 5 || true
 ' ; colab sessions && colab usage
-
-colab-board progress <owner>-<task> --pct <0-100> --eta-min <rem_min> [--phase run|sync] [--stage "<stage>"]
 ```
 
-Heartbeat line: `[Patrol HH:MM] step=N (+dN) | loss=... | GPU=U% VRAM=X/Y GiB | disk=D% | remote_ckpt=... | rate=R CU/hr`
+1. **Throughput vs 5m Baseline**: Did `step/s` drop `>20%`, is GPU util/power oscillating, or is `>35%` VRAM idle with `>20m` remaining?
+2. **Stage & Pipeline Flow**: Which stage is active? Did prior stage outputs validate (file count, schema, non-empty)? Is eval, metric computation, checkpointing, or synchronous upload taking `>15%` of wall time or blocking GPU compute?
+3. **Metric & Optimization Trajectory**: Are `loss`, `grad_norm`, lr schedule, and eval/generation samples improving as expected? Separate **engineering bugs** (broken mask/label/padding/dtype/eval script -> fix in place) from **scientific/hyperparameter failures** (clean code, non-converging or regressing objective).
+4. **Self-Calibrated Runway**: Recompute `rem_min` and projected `CU` from live speed vs `colab usage` balance and VM age (`<24h` hard cap), then run:
+   ```bash
+   colab-board progress <owner>-<task> --pct <0-100> --eta-min <rem_min> [--phase run|sync] [--stage "<stage>"]
+   ```
 
-## 3. Anomaly Triage
+**Mandatory Patrol Output & ROI Gate** (never end a patrol without an explicit decision):
+`[Patrol HH:MM | <stage>] step=N (+dN, S step/s vs B base) | metric=... | GPU=U% VRAM=X/Y GiB P=W | ETA=Mm (~C CU / bal B CU) -> DECISION: KEEP | HOT_TUNE_RESUME | FIX_STAGE_BUG | STOP_OR_ESCALATE`
+- Whenever an iso-semantics speedup or stage fix saves `> 3x` restart cost, save ckpt, kill only the inner PID, patch, and resume on the same VM.
 
-| Signal | Inspect | Action (Keep Scarce GPU) | Root Cause |
+## 3. Diagnosis & Intervention Matrix
+
+| Diagnosis | Evidence | Autonomous Action (Keep Scarce GPU) | Boundary / Escalation |
 | :--- | :--- | :--- | :--- |
-| **Frozen >=10m** | `ps`, `nvidia-smi` util/power | Save log, kill deadlocked PID (or `colab restart-kernel`), patch & restart | Dataloader workers, barriers, I/O |
-| **GPU util `0%`/`<30%`** | Disk/net I/O, step time | Stop slow job, move `.parquet` to `/content`, tune workers, restart | FUSE bottleneck, small batch |
-| **`Killed` / OOM** | Traceback + `dmesg` | Push surviving ckpt, lower batch / add grad checkpointing, resume | Peak VRAM or host RAM |
-| **`NaN`/`Inf` / collapse** | 50 lines pre-fault, grad norm, lr | Kill run, tune lr/precision/clipping, restart (stop VM only for redesign) | Warmup, `bf16`/`fp16` overflow, bad shard |
-| **`/content` >80% / sync stuck** | `du -sh /content/*`, stderr, token | Verify remote files before deleting local ckpts; refresh uploader auth | Missing `save_total_limit` or uncaught exit |
-| **Empty SSH / `429` / dropped WS** | `colab sessions`, wait 5s, short SSH | **Unknown state; do NOT stop.** Confirm PID liveness and resume patrols | 3600s token expiry or SSH lock |
-| **Preempted (`404`/`401`)** | `colab sessions && colab usage` | `colab-board sync`, clear own stale local session, re-grab, resume | Check step/shard cursor |
+| **Underutilized 80G+ GPU** (`VRAM <65%` or low power/step rate) | `nvidia-smi`, `dt/step`, batch/worker config | Save ckpt, scale `micro_batch`↑ + `grad_accum`↓ (same global batch), raise eval batch/`num_workers`, resume | Only skip if `<15m` left (`saved < 3x restart`) |
+| **Eval / save / sync bottleneck (`>15%` wall time)** | Timestamps around eval/save/upload in `run.log` | Subsample/shard intermediate eval, raise eval batch, switch uploads to async background, resume | Keep full eval for final checkpoint |
+| **Throughput decay (`step/s` down `>20%`) or `GPU <30%`** | Growing step time, disk/FUSE I/O, host RAM swap | Check memory leaks/growing history lists, copy `.parquet` to `/content` SSD, fix bottleneck & resume | Inspect `dmesg`/CPU throttling |
+| **Stage handoff bug / bad output / `Killed` / OOM** | Stage output files, traceback, `dmesg` | Push intact ckpt, fix stage script / lower `micro_batch` + raise `grad_accum` / enable grad ckpt, resume | Never `colab stop` on code/OOM faults |
+| **Loss flatline / `NaN` / metric collapse** | 50 lines pre-fault, `grad_norm`, lr, data batch sample | First audit code (labels, masks, `bf16` vs `fp16`, lr warmup, eval bug) & fix bugs in place | If code is clean and hyperparams/method fail: save ckpt; run quick `L4`/subset ablations if open-ended, or pause & report if benchmark spec is fixed |
+| **Projected CU / ETA threatens balance or `24h` VM cap** | `rem_min` vs VM age & `colab usage` balance | Tighten ckpt + remote sync cadence, cut non-essential intermediate evals, split into resumable chunks | Escalate to user if remaining balance cannot cover run |
+| **Empty SSH / `429` / dropped WS / `404` preemption** | `colab sessions && colab usage` | Empty SSH/`429`: **unknown state, do NOT stop**, re-probe in 5s. `404`: `colab-board sync`, re-grab, resume from remote ckpt | Verify step/shard cursor on resume |

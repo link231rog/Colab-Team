@@ -4,8 +4,8 @@ description: >-
   Team workflow and CLI guardrails for Google Colab Pay-As-You-Go via `colab` CLI:
   owner-isolated naming, total-CU GPU selection, parallel 10m L4 pilot before
   full-scale runs, multi-pool grabbing with warm GPU handoffs, Colab-Team dashboard
-  monitoring, off-machine persistence, and periodic experiment patrols (`colab new/run/exec/ssh/stop/usage`,
-  `colab-grab`, `colab-board`, `colab-team-dashboard`).
+  monitoring, off-machine persistence, and active 5m/10m diagnosis & hot-tuning
+  patrols (`colab new/run/exec/ssh/stop/usage`, `colab-grab`, `colab-board`, `colab-team-dashboard`).
 ---
 
 # Colab-Team Operations Guide (`colab` CLI)
@@ -18,21 +18,21 @@ Coordinate shared Google Colab PayG GPUs across teammates and agents. Run `colab
 
 - **Ownership (`<owner>-<task>`)**: Use lowercase `[a-z0-9-]+` (`alice-sft`, `bob-eval`; `colab-grab` appends `-g4`/`-a100`). `<owner>` resolves `COLAB_OWNER > $SUDO_USER > $USER` (normalized `[a-z0-9]+`, rejecting `root`/`ubuntu`/`admin`/`user`). Pass `-s <owner>-<task>` everywhere; isolate remote storage under `<owner>/<task>`. Never inspect, alter, or stop peer or `[?]` sessions.
 - **Protect scarce GPUs (`G4`/`A100`/`H100`)**: 10m of live debugging costs ~1.85 CU (~$0.19), cheaper than re-queueing. On OOM/`NaN`/code error/WebSocket drop/empty SSH, kill only the inner process or run `colab restart-kernel`; never put `colab stop` in error handlers or `finally`. Stop only after verifying off-machine outputs or user confirmation.
-- **Cost confirmation**: CUs burn wall-clock. Before allocating `L4`, `G4`, `A100`, `H100`, or `--high-mem`, state tier, est. runtime/CU, and storage target, then confirm.
+- **Self-calibrated runway (no preset budget assumed)**: CUs burn wall-clock, and experiments rarely start with known runtimes or budgets. Check live balance (`colab usage`) up front (confirm explicitly before `H100` or when balance is low), then derive actual stage durations, `ETA`, and projected `CU` autonomously from pipeline code + the 10m `L4` pilot + the first 5m on the target GPU. Escalate if projected spend threatens account balance or Colab's `<24h` VM cap.
 - **Total-CU GPU selection (`{T4, L4, G4, H100, A100}`)**: Minimize `CU/hr * runtime`:
   - `L4`/`T4`: 10m pre-scale pilots, smoke tests, <30m jobs, or setup-bound runs.
   - **80G+ pools** (`G4` 96 GB ~11.2 CU/hr, `A100 --high-mem` 80 GB ~11.0 CU/hr): medium/heavy training and batch eval (higher BW/CU than `L4` 300 GB/s; uniform VRAM for team handoffs).
   - `A100` 40 GB / `H100`: explicit requests only. Verify via `nvidia-smi` ([`references/gpu-grabbing.md`](references/gpu-grabbing.md)).
 - **Parallel 10m `L4` pilot gate**: Whenever grabbing a high-tier GPU (`G4`/`A100`/`H100`), run a parallel `<=10m` (`~0.4 CU`) pilot on `L4` (or `T4`) named `<owner>-<task>-pilot` to catch data bugs, profile I/O and step speed, and verify 1 checkpoint save/resume, then `colab stop -s <owner>-<task>-pilot`. **Never launch full-scale runs until the pilot passes and speed bottlenecks are fixed** (if a bug needs `>10m` to fix after the 80G+ GPU arrives, release the 80G+ GPU via `colab-board finish --allow-team`; if opening `L4` hits `412`, run the 10m pilot on the acquired GPU first).
 - **Off-machine persistence**: `/content` wipes on stop/preemption. Save datasets and checkpoints to HF Hub/Buckets, GCS, S3/R2, or a private archive host (avoid Drive FUSE for heavy files).
-- **Patrols (>10m)**: Check every ~10m (refreshes 3600s proxy token, resets idle timer, updates `colab-board progress`).
+- **Active patrols (5m squeeze + 10m workflow diagnosis)**: Patrols are for **diagnosing and fixing**, never passive status pings. Run a **T+5m squeeze check** to max out VRAM/throughput and record baseline speed, then audit **hardware utilization, stage bottlenecks, metric validity, and self-calibrated CU runway** every ~10m — hot-patching code and resuming from checkpoint whenever `time_saved > 3x restart_cost`.
 
 ## Workflow
 
 ### 1. Pre-Check & Estimate
 1. Inspect live board: `colab-board show` (or `colab-team-dashboard [--owner <name>] [--me]`). `claim` a matching warm offer before allocating. Diagnose `401`/`403` with `colab whoami </dev/null` (`colab auth` is VM-only).
 2. Run `python3 -m py_compile` locally first; run plotting locally after stopping the GPU.
-3. Quote CU/hr (`~$0.10/CU` via `colab usage`: CPU ~0.1-0.2, T4 ~1.2-1.8, L4 ~2.3, A100 std ~8.2, A100-HM ~11.0, G4 ~11.2, H100 ~18-20+), `<owner>-<task>` (+ `-pilot`), pool, and storage target.
+3. Inspect pipeline stages and `colab usage` rates (`~$0.10/CU`: CPU ~0.1-0.2, T4 ~1.2-1.8, L4 ~2.3, A100 std ~8.2, A100-HM ~11.0, G4 ~11.2, H100 ~18-20+); calibrate real `ETA` and `CU` projections from pilot + 5m live throughput rather than guessing up front.
 
 ### 2. Acquire & Launch
 - **Parallel background grab + 10m `L4` pilot**: Never poll GPUs inside an LLM loop. Start `colab-grab <owner>-<task> --max-min 120 --eta-min <min>` in the background (80G+ pools, `assign.lock.0..N-1`, 5s handoff checks, `--wake-agent codex|codex-queue|claude`, `--wake-webhook <URL>`, `--wake-cmd`, `--on-wake-fail hold`), and immediately run a `<=10m` pilot on `L4` (`colab run -s <owner>-<task>-pilot --gpu L4 --timeout 600 ...`, or `colab new -s <owner>-<task>-pilot --gpu L4` + `colab stop`) to check data integrity and optimize throughput before launching full-scale runs. Verify `nvidia-smi` before deps/data; on claimed handoffs inspect `nvidia-smi`/`ps` and work in `/content/<owner>-<task>` ([`references/gpu-grabbing.md`](references/gpu-grabbing.md)).
@@ -41,11 +41,15 @@ Coordinate shared Google Colab PayG GPUs across teammates and agents. Run `colab
 - **Long / scarce GPUs**: Allocate `colab new -s <owner>-<task> [--gpu <TIER>]` (or `colab run --keep`). Run detached over SSH (3600s token):
   `colab ssh -s <owner>-<task> -- 'nohup ... > /content/run.log 2>&1 </dev/null & echo $! > /content/run.pid'` (or `tmux`). Use `colab exec` only for short notebooks, stateful Jupyter debugging, or SSH `429` fallback.
 
-### 3. Pre-Flight & 10m Patrols
-- Before launch: set `PYTHONUNBUFFERED=1` (guard `.reconfigure()` with `hasattr` for `ipykernel`), test 1 step + checkpoint save/resume, set `save_total_limit`.
-- Every ~10m: check processes, `nvidia-smi`, log errors, `/content` free >15%, remote sync timestamps, `colab sessions && colab usage`, and update board:
-  `colab-board progress <owner>-<task> --pct <0-100> --eta-min <min> [--phase run|sync] [--stage "<label>"]`.
-- Kill only faulty inner processes on errors; treat empty SSH/`429` as unknown state ([`references/experiment-patrol.md`](references/experiment-patrol.md)).
+### 3. Pre-Flight, T+5m Squeeze & Active 10m Patrols
+- **Before launch**: Set `PYTHONUNBUFFERED=1` (guard `.reconfigure()` with `hasattr` for `ipykernel`), ensure resumable checkpoints + `save_total_limit`, and map out every pipeline stage (`prep -> train -> eval -> infer -> sync`).
+- **T+5m squeeze check**: 5 minutes into full-scale launch, inspect `nvidia-smi` + step timing + code. If VRAM free `>35%` or GPU util/power sags, hot-tune **iso-semantics speed knobs** immediately (`micro_batch` up + `grad_accum` down keeping global batch constant, eval batch size up, `num_workers`/`pin_memory`, `.parquet` on `/content` SSD, `bf16`/SDPA, trimming eval/save overhead `<15%`), restart from ckpt, and record calibrated baseline `step/s` + derived `ETA`/`CU`.
+- **Every ~10m active 4-axis audit**: Read current stage code + recent logs + telemetry to evaluate:
+  1. **Throughput drift**: `step/s` down `>20%` vs 5m baseline or `>35%` VRAM left with `>20m` remaining.
+  2. **Stage/flow bottlenecks**: eval, save, or sync eating `>15%` wall time; stage handoffs stalled, repeating shards, or writing empty/corrupt outputs.
+  3. **Metric & training health**: flatlined loss, zero/exploding `grad_norm`, or regressing eval — fix **code/data/mask/eval bugs** in place and resume; for **scientific/hyperparameter dead ends** (code clean, objective failing), save ckpt + evidence, pivot via quick `L4`/subset probes if exploring autonomously, or pause & report if strict ablation parity is required.
+  4. **Dynamic runway**: recompute real `ETA` & projected `CU` vs `colab usage` balance and `<24h` VM age, then run `colab-board progress <owner>-<task> --pct <0-100> --eta-min <min> [--phase run|sync] [--stage "<label>"]`.
+- **Action rule**: End every patrol with `KEEP`, `HOT_TUNE_RESUME` (when `time_saved > 3x restart_cost`), `FIX_STAGE_BUG`, or `STOP_OR_ESCALATE`. Kill only inner processes (keep the VM); treat empty SSH/`429` as unknown state ([`references/experiment-patrol.md`](references/experiment-patrol.md)).
 
 ### 4. Data Transfer & Sync
 - Stream filtered code via `tar | colab ssh` (1-2s). Stage datasets offline (`0 CU`) to HF/GCS/R2/S3 (pass secrets via `stdin` `umask 077` or `--env`; copy `.parquet` to `/content` SSD). Relay small private artifacts via `colab ssh --proxy-mode`; never store keys/creds inside VMs ([`references/data-transfer.md`](references/data-transfer.md)).
