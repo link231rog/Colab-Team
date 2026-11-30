@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+build/
+dist/
+.venv/
+.pytest_cache/
+
+# Runtime state & lockfiles
+board.json
+*.lock
+*.lock.*
+sessions.json
+colab.log
+
+# OS & editor
+.DS_Store
+.idea/
+.vscode/

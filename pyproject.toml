@@ -1,0 +1,49 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "colab-team"
+version = "0.1.0"
+description = "Multi-user & multi-agent GPU coordination, warm handoffs, orphan-free grabbing, and Colab-Team dashboard for Google Colab CLI"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+keywords = ["google-colab", "gpu", "cli", "tui", "dashboard", "agent-skill", "mlops"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+]
+dependencies = [
+    "textual>=1.0.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/link231rog/Colab-Team"
+Repository = "https://github.com/link231rog/Colab-Team"
+Issues = "https://github.com/link231rog/Colab-Team/issues"
+
+[project.scripts]
+colab-board = "colab_board:main"
+colab-grab = "colab_grab:main"
+colab-team-dashboard = "colab_tui:main"
+colab-top = "colab_tui:main"
+
+[tool.setuptools]
+package-dir = {"" = "scripts"}
+py-modules = ["colab_board", "colab_grab", "colab_tui"]
