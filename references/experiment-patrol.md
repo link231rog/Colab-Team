@@ -1,6 +1,6 @@
 # Experiment Pre-Flight, Self-Calibration & Active Patrols
 
-Patrols exist to **diagnose bottlenecks, fix pipeline/stage bugs, and squeeze full GPU throughput** — never to print passive "still alive" pings. Do not assume preset budgets or ETAs; calibrate baseline speed, stage durations, and CU runway autonomously from live runs.
+Patrols exist to **diagnose bottlenecks, fix pipeline/stage bugs, and squeeze full GPU throughput** — never to print passive "still alive" pings. Anchor every patrol on finishing the task cleanly — never enforce hard per-task CU caps; calibrate baseline speed, stage durations, and task `ETA` autonomously from live runs.
 
 ## 1. Pre-Launch & Autonomous Calibration
 
@@ -22,7 +22,7 @@ colab ssh -s <owner>-<task> -- 'nohup env PYTHONUNBUFFERED=1 python3 -u /content
 ### Cadence 1 — `T+5m` Hardware & Pipeline Squeeze (Mandatory First Check)
 5 minutes after full-scale launch, inspect telemetry + logs + training code:
 - **Squeeze unused VRAM & compute (iso-semantics)**: If VRAM free `>35%` (e.g. `<60 GiB` on 96 GB `G4`) or GPU util/power sags, raise `micro_batch` and lower `grad_accum` by the **same factor** (keeping global effective batch & optimization dynamics identical), increase eval batch size, tune `num_workers`/`pin_memory`/`prefetch_factor`, stage `.parquet` to `/content` SSD, and cap eval/save wall-time share to `<15%`. Save/restart immediately while sunk cost is `<5m`.
-- **Record self-calibrated baseline**: Measure steady `step/s` (or `tok/s`), VRAM/power, total steps/items per stage, and `colab usage` balance; compute real `ETA` and projected total `CU`, then update `colab-board progress`.
+- **Record self-calibrated baseline**: Measure steady `step/s` (or `tok/s`), VRAM/power, and remaining steps/items per stage; compute real task `ETA`, then update `colab-board progress`.
 
 ### Cadence 2 — Every `~10m` 4-Axis Diagnosis & Hot-Fix Patrol
 Run telemetry probe as clean separate commands (on SSH `429`, sleep 5s or use `colab exec -s <owner>-<task> -f ...`), inspect **both logs and current stage source code**, and score 4 axes:
@@ -40,7 +40,7 @@ colab ssh -s <owner>-<task> -- bash -lc '
 '
 ```
 
-Run session and balance checks as separate single commands (avoid chaining `;` / `&&` onto `colab ssh`):
+Run session and usage checks as separate single commands (avoid chaining `;` / `&&` onto `colab ssh`):
 
 ```bash
 colab sessions
@@ -50,13 +50,13 @@ colab usage
 1. **Throughput vs 5m Baseline**: Did `step/s` drop `>20%`, is GPU util/power oscillating, or is `>35%` VRAM idle with `>20m` remaining?
 2. **Stage & Pipeline Flow**: Which stage is active? Did prior stage outputs validate (file count, schema, non-empty)? Is eval, metric computation, checkpointing, or synchronous upload taking `>15%` of wall time or blocking GPU compute?
 3. **Metric & Optimization Trajectory**: Are `loss`, `grad_norm`, lr schedule, and eval/generation samples improving as expected? Separate **engineering bugs** (broken mask/label/padding/dtype/eval script -> fix in place) from **scientific/hyperparameter failures** (clean code, non-converging or regressing objective).
-4. **Self-Calibrated Runway**: Recompute `rem_min` and projected `CU` from live speed vs `colab usage` balance and VM age (`<24h` hard cap), then run:
+4. **Task ETA & `<24h` Continuity**: Recompute `pct` and `rem_min` to task completion against VM age (`<24h` hard cap) so long tasks checkpoint and continue cleanly across VM lifetimes — never abort a progressing task over CU spend. Update:
    ```bash
    colab-board progress <owner>-<task> --pct <0-100> --eta-min <rem_min> [--phase run|sync] [--stage "<stage>"]
    ```
 
 **Mandatory Patrol Output & ROI Gate** (never end a patrol without an explicit decision):
-`[Patrol HH:MM | <stage>] step=N (+dN, S step/s vs B base) | metric=... | GPU=U% VRAM=X/Y GiB P=W | ETA=Mm (~C CU / bal B CU) -> DECISION: KEEP | HOT_TUNE_RESUME | FIX_STAGE_BUG | STOP_OR_ESCALATE`
+`[Patrol HH:MM | <stage>] step=N/Total (+dN, S step/s vs B base) | metric=... | GPU=U% VRAM=X/Y GiB P=W | ETA=Mm (vm_age=Hh/24h) -> DECISION: KEEP | HOT_TUNE_RESUME | FIX_STAGE_BUG | STOP_OR_ESCALATE`
 - Whenever an iso-semantics speedup or stage fix saves `> 3x` restart cost, save ckpt, kill only the inner PID, patch, and resume on the same VM.
 
 ## 3. Diagnosis & Intervention Matrix
@@ -68,5 +68,5 @@ colab usage
 | **Throughput decay (`step/s` down `>20%`) or `GPU <30%`** | Growing step time, disk/FUSE I/O, host RAM swap | Check memory leaks/growing history lists, copy `.parquet` to `/content` SSD, fix bottleneck & resume | Inspect `dmesg`/CPU throttling |
 | **Stage handoff bug / bad output / `Killed` / OOM** | Stage output files, traceback, `dmesg` | Push intact ckpt, fix stage script / lower `micro_batch` + raise `grad_accum` / enable grad ckpt, resume | Never `colab stop` on code/OOM faults |
 | **Loss flatline / `NaN` / metric collapse** | 50 lines pre-fault, `grad_norm`, lr, data batch sample | First audit code (labels, masks, `bf16` vs `fp16`, lr warmup, eval bug) & fix bugs in place | If code is clean and hyperparams/method fail: save ckpt; run quick `L4`/subset ablations if open-ended, or pause & report if benchmark spec is fixed |
-| **Projected CU / ETA threatens balance or `24h` VM cap** | `rem_min` vs VM age & `colab usage` balance | Tighten ckpt + remote sync cadence, cut non-essential intermediate evals, split into resumable chunks | Escalate to user if remaining balance cannot cover run |
+| **Task ETA exceeds `24h` VM cap (or account CU near `0`)** | `rem_min` vs VM age; `colab usage` | Tighten ckpt + remote sync cadence and split into resumable stages so the task finishes cleanly across sessions (never abandon a valid run over a per-task CU cap) | Warn user only if account balance is nearly empty (`colab usage`) |
 | **Empty SSH / `429` / dropped WS / `404` preemption** | `colab sessions`, `colab usage` | Empty SSH/`429`: **unknown state, do NOT stop**, re-probe in 5s. `404`: `colab-board sync`, re-grab, resume from remote ckpt | Verify step/shard cursor on resume |

@@ -44,7 +44,7 @@ colab-grab alice-sft --wake-agent claude --wake-session <session_id> --wake-work
 colab-grab alice-sft --pools a100-hm --prefer a100-hm --wake-cmd 'notify-send "GPU {session} ({gpu}) ready"'
 ```
 
-*Exit codes*: `0` = acquired (`GRABBED`/`CLAIMED`); `1` = budget exhausted; `2` = ineligible pools, `--max-active` cap, or single-round `412`; `130` = signal interrupted. Size batch/VRAM dynamically from `torch.cuda.get_device_properties(0).total_memory` across `G4` (Blackwell/CUDA 13) and `A100` (Ampere).
+*Exit codes*: `0` = acquired (`GRABBED`/`CLAIMED`); `1` = watch time exhausted; `2` = ineligible pools, `--max-active` cap, or single-round `412`; `130` = signal interrupted. Size batch/VRAM dynamically from `torch.cuda.get_device_properties(0).total_memory` across `G4` (Blackwell/CUDA 13) and `A100` (Ampere).
 
 ## 3. Task Board (`colab-board`) & Shared Server Notes
 

@@ -478,7 +478,7 @@ def build_wake_prompt(
         f"- session: {sess}",
         f"- gpu: {gpu or '?'} (VRAM={vram_mib} MiB)",
         f"- workdir: {workdir}",
-        f"- protocol: Follow Colab-Team rules — verify `nvidia-smi`, work isolated in `/content/{task_id}`, run a T+5m throughput/VRAM squeeze check to calibrate ETA/CU, run active 10m patrols diagnosing speed/stage bottlenecks/metrics (hot-tuning from ckpt when needed) while updating `colab-board progress`, and release via `colab-board finish` after verifying off-machine artifacts.",
+        f"- protocol: Follow Colab-Team rules — verify `nvidia-smi`, work isolated in `/content/{task_id}`, anchor on task completion (no per-task CU cap), run a T+5m throughput/VRAM squeeze check to calibrate stage ETA, run active 10m patrols diagnosing speed/stage bottlenecks/metrics (hot-tuning from ckpt when needed) while updating `colab-board progress`, and release via `colab-board finish` after verifying off-machine artifacts.",
     ]
     if user_prompt:
         lines.append(f"- instructions:\n{user_prompt}")
@@ -793,7 +793,7 @@ def main() -> int:
     ap.add_argument("--keep", type=int, default=1, help="Number of GPUs to keep on multi-win (default: 1)")
     ap.add_argument("--max-min", type=float, default=20.0, help="Max watch duration in minutes (default: 20, 0=single round)")
     ap.add_argument("--max-rounds", type=int, default=0, help="Optional hard round cap (default: 0=bounded by --max-min)")
-    ap.add_argument("--max-active", type=int, default=0, help="Optional budget cap (default: 0=disabled, trust real 412)")
+    ap.add_argument("--max-active", type=int, default=0, help="Optional active-VM cap (default: 0=disabled, trust real 412)")
     ap.add_argument("--ttl-min", type=int, default=180, help="Board wait queue TTL in minutes (default: 180)")
     ap.add_argument("--keep-wait", action="store_true", help="Keep waiting-queue entry on board.json when interrupted or timed out")
     ap.add_argument("--allow-team", action="store_true", help="Allow team handoff when --on-wake-fail hold releases an unclaimed GPU")
