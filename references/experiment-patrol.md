@@ -11,6 +11,8 @@ Patrols exist to **diagnose bottlenecks, fix pipeline/stage bugs, and squeeze fu
 
 ## 2. Detached Launch, T+5m Squeeze & 10m Active Patrol Loop
 
+> **Short-context & clean-shell discipline**: When the parent session already carries large context (e.g. long research/coding threads), run each T+5m squeeze, 10m patrol, and remote sync/hot-patch inside a **fresh short-context subagent** — pass only `(session, repo_path, stage_map, baseline_metrics)` and return the one-line patrol verdict plus patch summary. Always invoke `colab ssh`, `colab sessions`, and `colab usage` as **separate single commands** without outer `;`, `&&`, or `|| true` chaining, avoiding repeated full-trajectory tool-safety re-audits and 5-10s stalls.
+
 Launch detached (`nohup`/`tmux`) over `colab ssh` (3600s proxy token):
 
 ```bash
@@ -23,7 +25,7 @@ colab ssh -s <owner>-<task> -- 'nohup env PYTHONUNBUFFERED=1 python3 -u /content
 - **Record self-calibrated baseline**: Measure steady `step/s` (or `tok/s`), VRAM/power, total steps/items per stage, and `colab usage` balance; compute real `ETA` and projected total `CU`, then update `colab-board progress`.
 
 ### Cadence 2 — Every `~10m` 4-Axis Diagnosis & Hot-Fix Patrol
-Run telemetry probe (on SSH `429`, sleep 5s or use `colab exec -s <owner>-<task> -f ...`), inspect **both logs and current stage source code**, and score 4 axes:
+Run telemetry probe as clean separate commands (on SSH `429`, sleep 5s or use `colab exec -s <owner>-<task> -f ...`), inspect **both logs and current stage source code**, and score 4 axes:
 
 ```bash
 colab ssh -s <owner>-<task> -- bash -lc '
@@ -35,7 +37,14 @@ colab ssh -s <owner>-<task> -- bash -lc '
   echo "=== LOG TAIL ==="; [ -f /content/run.log ] && tail -n 40 /content/run.log || true
   echo "=== ANOMALIES ==="; [ -f /content/run.log ] && grep -iE "nan|inf|traceback|out of memory|cuda error|killed|error|warning" /content/run.log | tail -n 12 || true
   echo "=== OOM DMESG ==="; dmesg -T 2>/dev/null | grep -iE "oom|killed process" | tail -n 5 || true
-' ; colab sessions && colab usage
+'
+```
+
+Run session and balance checks as separate single commands (avoid chaining `;` / `&&` onto `colab ssh`):
+
+```bash
+colab sessions
+colab usage
 ```
 
 1. **Throughput vs 5m Baseline**: Did `step/s` drop `>20%`, is GPU util/power oscillating, or is `>35%` VRAM idle with `>20m` remaining?
@@ -60,4 +69,4 @@ colab ssh -s <owner>-<task> -- bash -lc '
 | **Stage handoff bug / bad output / `Killed` / OOM** | Stage output files, traceback, `dmesg` | Push intact ckpt, fix stage script / lower `micro_batch` + raise `grad_accum` / enable grad ckpt, resume | Never `colab stop` on code/OOM faults |
 | **Loss flatline / `NaN` / metric collapse** | 50 lines pre-fault, `grad_norm`, lr, data batch sample | First audit code (labels, masks, `bf16` vs `fp16`, lr warmup, eval bug) & fix bugs in place | If code is clean and hyperparams/method fail: save ckpt; run quick `L4`/subset ablations if open-ended, or pause & report if benchmark spec is fixed |
 | **Projected CU / ETA threatens balance or `24h` VM cap** | `rem_min` vs VM age & `colab usage` balance | Tighten ckpt + remote sync cadence, cut non-essential intermediate evals, split into resumable chunks | Escalate to user if remaining balance cannot cover run |
-| **Empty SSH / `429` / dropped WS / `404` preemption** | `colab sessions && colab usage` | Empty SSH/`429`: **unknown state, do NOT stop**, re-probe in 5s. `404`: `colab-board sync`, re-grab, resume from remote ckpt | Verify step/shard cursor on resume |
+| **Empty SSH / `429` / dropped WS / `404` preemption** | `colab sessions`, `colab usage` | Empty SSH/`429`: **unknown state, do NOT stop**, re-probe in 5s. `404`: `colab-board sync`, re-grab, resume from remote ckpt | Verify step/shard cursor on resume |

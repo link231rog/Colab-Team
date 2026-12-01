@@ -34,7 +34,7 @@ flowchart LR
 - **`colab-team-dashboard` (alias `colab-top`)**: Read-only Textual UI (never allocates, stops, or SSH-probes peers). Shows live CU balance, burn rate, runway, resolved `[?]` rows, progress bars, wait queue, and your own `nvidia-smi` telemetry + log tail.
 - **`colab-grab`**: Stdlib-only multi-pool grabber. Filters `eligibleGpus`, probes `G4` + `A100 --high-mem`, checks warm handoffs every 5s during backoff/cooldown, and runs `--wake-agent codex|codex-queue|claude`, redacted Slack/Feishu/DingTalk webhooks, or `--wake-cmd`.
 - **`colab-board`**: Stdlib-only `flock`-backed task board (`wait`, `claim`, `progress`, `finish`, `reap`, `sync`).
-- **Agent Skill (`SKILL.md` + `references/`)**: Rules for total-CU tier selection, parallel 10m `L4` pilots, preserving preinstalled `torch`/CUDA, detached `colab ssh` runs, and **active T+5m squeeze + 10m diagnostic patrols** (self-calibrating ETA/CU, hot-fixing stage/throughput bottlenecks, and resuming in place from checkpoints).
+- **Agent Skill (`SKILL.md` + `references/`)**: Rules for total-CU tier selection, parallel 10m `L4` pilots, preserving preinstalled `torch`/CUDA, detached `colab ssh` runs, **active T+5m squeeze + 10m diagnostic patrols** (self-calibrating ETA/CU, hot-fixing stage/throughput bottlenecks, and resuming in place from checkpoints), and **short-context / clean-shell isolation** for remote patrol loops.
 
 ## Installation (Single Machine)
 
