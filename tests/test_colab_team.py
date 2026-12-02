@@ -522,6 +522,7 @@ def test_install_sh_server_wrappers_source_shared_env_and_respect_overrides(tmp_
     res = subprocess.run(["bash", str(REPO_ROOT / "install.sh")], env=install_env, capture_output=True, text=True)
     assert res.returncode == 0, res.stderr
     assert (bin_dir / "colab-board").is_file()
+    assert (bin_dir / "colab-sync").is_file()
     assert (bin_dir / "colab-team-dashboard").is_file()
     assert sys.executable in (bin_dir / "colab-team-dashboard").read_text(encoding="utf-8")
 
@@ -547,5 +548,140 @@ def test_dashboard_honors_colab_sessions_file_env(monkeypatch: pytest.MonkeyPatc
     monkeypatch.setenv("COLAB_SESSIONS_FILE", str(custom_sess))
     app = ct.ColabTopApp(me_owner="alice")
     assert app.sessions_file == custom_sess
+
+
+def test_colab_sync_push_excludes_data_enforces_cap_and_zero_xattrs(tmp_path: Path) -> None:
+    proj = tmp_path / "proj"
+    (proj / "src").mkdir(parents=True)
+    (proj / "data" / "raw").mkdir(parents=True)
+    (proj / "src" / "train.py").write_text("print('ok')\n", encoding="utf-8")
+    (proj / "data" / "raw" / "huge.bin").write_bytes(b"X" * (2 * 1024 * 1024))
+    (proj / "data" / "tiny.json").write_text('{"ok": true}\n', encoding="utf-8")
+    (proj / "big_src.txt").write_bytes(b"A" * (600 * 1024))
+
+    # 1) Exceeding --max-mb fails fast listing offenders
+    env = {**os.environ, "COLAB_OWNER": "alice"}
+    r_cap = _run_py(
+        SCRIPTS_DIR / "colab_sync.py",
+        ["push", "-s", "alice-sft-g4", str(proj), "--max-mb", "0.2", "--dry-run"],
+        env,
+    )
+    assert r_cap.returncode == 2
+    assert "big_src.txt" in r_cap.stderr
+    assert "huge.bin" not in r_cap.stderr  # data/ excluded before size check
+
+    # 2) Streaming tarball excludes data/raw, honors --include, emits zero xattrs
+    received_tar = tmp_path / "received.tar.gz"
+    fake_bin = _make_fake_colab(
+        tmp_path,
+        f"""
+if [ "$1" = "ssh" ]; then
+  cat > "{received_tar}"
+  exit 0
+fi
+exit 0
+""",
+    )
+    env_push = {**env, "PATH": f"{fake_bin}:{os.environ['PATH']}"}
+    r_ok = _run_py(
+        SCRIPTS_DIR / "colab_sync.py",
+        ["push", "-s", "alice-sft-g4", str(proj), "--include", "data/tiny.json", "--max-mb", "2"],
+        env_push,
+    )
+    assert r_ok.returncode == 0, r_ok.stderr
+    assert "SYNCED 3 files" in r_ok.stdout
+
+    import tarfile
+
+    with tarfile.open(received_tar, "r:gz") as tf:
+        names = sorted(tf.getnames())
+        assert names == ["big_src.txt", "data/tiny.json", "src/train.py"]
+        for m in tf.getmembers():
+            assert not any("xattr" in k.lower() for k in m.pax_headers)
+
+
+def test_colab_sync_launch_two_step_byte_check_and_setsid(tmp_path: Path) -> None:
+    script = tmp_path / "setup.sh"
+    script.write_text("#!/usr/bin/env bash\necho HELLO_SETUP\n", encoding="utf-8")
+    expected_len = len(script.read_bytes())
+
+    # 1) Byte mismatch aborts before step 2
+    bad_dir = tmp_path / "bad"
+    bad_dir.mkdir()
+    fake_bad = _make_fake_colab(
+        bad_dir,
+        """
+if [ "$1" = "ssh" ]; then
+  echo "0"
+  exit 0
+fi
+exit 0
+""",
+    )
+    r_bad = _run_py(
+        SCRIPTS_DIR / "colab_sync.py",
+        ["launch", "-s", "alice-sft-g4", str(script), "--verify-sec", "0"],
+        {**os.environ, "PATH": f"{fake_bad}:{os.environ['PATH']}", "COLAB_OWNER": "alice"},
+    )
+    assert r_bad.returncode == 1
+    assert "byte mismatch" in r_bad.stderr
+
+    # 2) Valid upload + 429 retry on step 2 + setsid ALIVE check
+    calls_file = tmp_path / "calls.txt"
+    ok_dir = tmp_path / "ok"
+    ok_dir.mkdir()
+    fake_ok = _make_fake_colab(
+        ok_dir,
+        f"""
+echo "$@" >> "{calls_file}"
+n=$(wc -l < "{calls_file}")
+if [ "$n" -eq 1 ]; then
+  cat | wc -c
+  exit 0
+fi
+if [ "$n" -eq 2 ]; then
+  echo "[colab] Already-active SSH session (HTTP 429)" >&2
+  exit 255
+fi
+echo "COLAB_SYNC_STATE ALIVE 4321"
+echo "HELLO_SETUP"
+exit 0
+""",
+    )
+    r_ok = _run_py(
+        SCRIPTS_DIR / "colab_sync.py",
+        ["launch", "-s", "alice-sft-g4", str(script), "--verify-sec", "0", "--retry-delay", "0.05"],
+        {**os.environ, "PATH": f"{fake_ok}:{os.environ['PATH']}", "COLAB_OWNER": "alice"},
+    )
+    assert r_ok.returncode == 0, r_ok.stderr
+    assert f"LAUNCHED pid=4321 state=ALIVE bytes={expected_len}" in r_ok.stdout
+    assert "HELLO_SETUP" in r_ok.stdout
+    calls = calls_file.read_text(encoding="utf-8")
+    assert "setsid" in calls
+
+
+def test_colab_sync_exec_kills_hung_colab_exec_on_timeout(tmp_path: Path) -> None:
+    fake_hang = _make_fake_colab(
+        tmp_path,
+        """
+if [ "$1" = "exec" ]; then
+  sleep 30
+  exit 0
+fi
+exit 0
+""",
+    )
+    t0 = time.monotonic()
+    r = _run_py(
+        SCRIPTS_DIR / "colab_sync.py",
+        ["exec", "-s", "alice-sft-g4", "-c", "print(1)", "--timeout", "0.3", "--grace", "0.7"],
+        {**os.environ, "PATH": f"{fake_hang}:{os.environ['PATH']}", "COLAB_OWNER": "alice"},
+        timeout=10,
+    )
+    dt = time.monotonic() - t0
+    assert r.returncode == 124
+    assert "hard timeout" in r.stderr
+    assert dt < 5.0
+
 
 

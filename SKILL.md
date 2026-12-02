@@ -4,15 +4,16 @@ description: >-
   Team workflow and CLI guardrails for Google Colab Pay-As-You-Go via `colab` CLI:
   owner-isolated naming, total-CU GPU selection, parallel 10m L4 pilot before
   full-scale runs, multi-pool grabbing with warm GPU handoffs, Colab-Team dashboard
-  monitoring, off-machine persistence, and active 5m/10m diagnosis & hot-tuning
-  patrols (`colab new/run/exec/ssh/stop/usage`, `colab-grab`, `colab-board`, `colab-team-dashboard`).
+  monitoring, off-machine persistence, safe code sync & detached launch, and active
+  5m/10m diagnosis & hot-tuning patrols (`colab new/run/exec/ssh/stop/usage`,
+  `colab-grab`, `colab-board`, `colab-sync`, `colab-team-dashboard`).
 ---
 
 # Colab-Team Operations Guide (`colab` CLI)
 
 Coordinate shared Google Colab PayG GPUs across teammates and agents. Run `colab help <cmd>` for upstream flags.
 
-> **CLI resolution**: Installed (`uv tool install .` or `./install.sh`): `colab-board`, `colab-grab`, `colab-team-dashboard` (`colab-top`). Skill-only: `python3 scripts/colab_board.py`, `python3 scripts/colab_grab.py`, `uv run scripts/colab_tui.py`.
+> **CLI resolution**: Installed (`uv tool install .` or `./install.sh`): `colab-board`, `colab-grab`, `colab-sync`, `colab-team-dashboard` (`colab-top`). Skill-only: `python3 scripts/colab_board.py`, `python3 scripts/colab_grab.py`, `python3 scripts/colab_sync.py`, `uv run scripts/colab_tui.py`.
 
 ## Guardrails
 
@@ -37,10 +38,9 @@ Coordinate shared Google Colab PayG GPUs across teammates and agents. Run `colab
 
 ### 2. Acquire & Launch
 - **Parallel background grab + 10m `L4` pilot**: Never poll GPUs inside an LLM loop. Start `colab-grab <owner>-<task> --max-min 120 --eta-min <min>` in the background (80G+ pools, `assign.lock.0..N-1`, 5s handoff checks, `--wake-agent codex|codex-queue|claude`, `--wake-webhook <URL>`, `--wake-cmd`, `--on-wake-fail hold`), and immediately run a `<=10m` pilot on `L4` (`colab run -s <owner>-<task>-pilot --gpu L4 --timeout 600 ...`, or `colab new -s <owner>-<task>-pilot --gpu L4` + `colab stop`) to check data integrity and optimize throughput before launching full-scale runs. Verify `nvidia-smi` before deps/data; on claimed handoffs inspect `nvidia-smi`/`ps` and work in `/content/<owner>-<task>` ([`references/gpu-grabbing.md`](references/gpu-grabbing.md)).
-- **Dependencies**: Use `uv pip install --system` without global `-U` (pin preinstalled `torch`/`torchvision`/`torchaudio`, isolate `vllm` in a `uv venv`, run 3s import test; [`references/env-setup.md`](references/env-setup.md)).
+- **Dependencies**: Pin preinstalled `torch`/`torchvision`/`torchaudio` (`-c /tmp/torch-pin.txt`) and install with `uv pip install --system` without global `-U` (avoid `colab install` for heavy ML deps, as it skips torch pins and falls back to unconstrained `pip`). Isolate heavy inference stacks (`vllm`/`sglang`) in a Python `3.12` venv (`uv venv --python /usr/bin/python3.12`) on Python `3.13+` Colab images, and run a 3s import + fast-kernel smoke test ([`references/env-setup.md`](references/env-setup.md)).
 - **Short (<=10m CPU/`T4`/`L4`)**: `colab run --gpu <TIER> --timeout <SEC> script.py [args...]`.
-- **Long / scarce GPUs**: Allocate `colab new -s <owner>-<task> [--gpu <TIER>]` (or `colab run --keep`). Run detached over SSH (3600s token):
-  `colab ssh -s <owner>-<task> -- 'nohup ... > /content/run.log 2>&1 </dev/null & echo $! > /content/run.pid'` (or `tmux`). Use `colab exec` only for short notebooks, stateful Jupyter debugging, or SSH `429` fallback.
+- **Long / scarce GPUs**: Allocate `colab new -s <owner>-<task> [--gpu <TIER>]` (or `colab run --keep`). Launch long setup or training detached via `colab-sync launch -s <owner>-<task> <script>` (2-step verified upload + `setsid` + liveness check). Never mix stdin `cat > script` with `&` inside one `&&` chain (shell precedence yields a 0-byte file), and never keep long setup/runs attached to foreground `colab ssh ... | tee`. Use `colab-sync exec -s <owner>-<task> --timeout 45 -f <script.py>` for `colab exec` fallback (enforces an external hard timeout).
 
 ### 3. Pre-Flight, T+5m Squeeze & Active 10m Patrols
 - **Before launch**: Set `PYTHONUNBUFFERED=1` (guard `.reconfigure()` with `hasattr` for `ipykernel`), ensure resumable checkpoints + `save_total_limit`, and map out every pipeline stage (`prep -> train -> eval -> infer -> sync`).
@@ -53,7 +53,8 @@ Coordinate shared Google Colab PayG GPUs across teammates and agents. Run `colab
 - **Action rule**: End every patrol with `KEEP`, `HOT_TUNE_RESUME` (when `time_saved > 3x restart_cost`), `FIX_STAGE_BUG`, or `STOP_OR_ESCALATE`. Kill only inner processes (keep the VM); treat empty SSH/`429` as unknown state ([`references/experiment-patrol.md`](references/experiment-patrol.md)).
 
 ### 4. Data Transfer & Sync
-- Stream filtered code via `tar | colab ssh` (1-2s). Stage datasets offline (`0 CU`) to HF/GCS/R2/S3 (pass secrets via `stdin` `umask 077` or `--env`; copy `.parquet` to `/content` SSD). Relay small private artifacts via `colab ssh --proxy-mode`; never store keys/creds inside VMs ([`references/data-transfer.md`](references/data-transfer.md)).
+- **Source only (`colab-sync push`)**: Stream clean source code via `colab-sync push -s <owner>-<task> .` (zero macOS xattr noise, excludes `data/` + logs/runs/weights/datasets by default, hard 20 MiB cap). Never bundle `data/` (especially raw splits) into SSH code tarballs.
+- **Datasets, weights & artifacts**: Stage datasets `>20 MB` offline (`0 CU`) in HF Buckets / GCS / R2 / S3 (pass secrets via `stdin` `umask 077` or `--env`; inject `HF_TOKEN` before downloading multi-shard models and filter unused formats via `ignore_patterns`; copy `.parquet` to `/content` SSD). Restrict `colab upload`/`download` to `<10 MB` single files; relay small private outputs via `colab ssh --proxy-mode`; never store keys/creds inside VMs ([`references/data-transfer.md`](references/data-transfer.md)).
 
 ### 5. Finish & Handoff
 Confirm off-machine outputs, cancel patrol timers, clear `/content` tokens if team handoff is enabled, and run:
@@ -68,7 +69,7 @@ colab-board finish <owner>-<task> --session <sess> [--allow-team]
 
 - **`412` (`TooManyAssignmentsError`)**: Account concurrency cap. `colab-grab` shares `assign.lock.0..N-1` (`COLAB_LOCK_SLOTS=3`) and triggers `180s` team cooldown (`COLAB_412_COOLDOWN_SEC=180`) while polling handoffs every 5s.
 - **`503` (~30s)**: Pool exhausted (`0 CU`). Never abort mid-request; let `colab-grab` wait out the response and skip `ineligibleGpus`.
-- **`429`**: One SSH tunnel per VM. Wait 5s between SSH calls or use `colab exec -s <owner>-<task> -f`.
+- **`429`**: One SSH tunnel per VM. Check local `ps aux | grep <sess>` first (never kill an interactive user terminal); wait 5s between SSH calls or use `colab-sync exec -s <owner>-<task> --timeout 45 -f <probe.py>` (external hard timeout prevents upstream `colab exec` init-cell hangs).
 - **`ipykernel` `OutStream` error**: Guard `.reconfigure()` with `hasattr(sys.stdout, "reconfigure")` or run `python3 -u` via `colab ssh`.
 - **`RuntimeError: Connection was lost.` (~60m)**: 3600s proxy token expired; VM/detached process keeps running. Re-check via `colab sessions` + short `colab ssh`.
 - **`404` / hung kernel**: On preemption (`404`), run `colab-board sync`, clear own stale local session, re-grab, and resume from off-machine checkpoint. On hung Jupyter kernel, run `colab restart-kernel -s <owner>-<task>`.

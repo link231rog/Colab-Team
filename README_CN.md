@@ -34,7 +34,8 @@ flowchart LR
 - **`colab-team-dashboard`（别名 `colab-top`）**：Textual 只读终端看板（不执行开卡/停卡，不 SSH 探测队友机器）。查看余额、烧币速率、续航、`[?]` 归属、任务进度、排队名单及本人会话 `nvidia-smi` 指标与日志尾部。
 - **`colab-grab`**：零依赖后台抢卡器。启动过滤 `eligibleGpus`，默认并发蹲守 **80G+ 池**（`G4` + `A100 --high-mem`），支持 `--wake-agent codex|codex-queue|claude`、飞书/钉钉/Slack Webhook（日志脱敏路径令牌）及 `--wake-cmd`。
 - **`colab-board`**：零依赖共享看板与热卡交接 CLI（`flock` 锁保护）。管理排队（`wait`）、认领（`claim`）、进度（`progress`）、交接/留卡（`finish`/`reap`）与同步清理（`sync`）。
-- **Agent Skill（`SKILL.md` + `references/`）**：规范总成本选卡、并行 10 分钟 `L4` 探路排雷、保活预装 `torch`/CUDA、`colab ssh` 后台运行、**T+5m 显存/吞吐压榨 + 10 分钟四维主动会诊巡检**（以任务完成为锚点不设单任务 CU 硬上限，自主标定阶段 ETA、热改瓶颈并从 ckpt 原地续跑），以及长会话中的**短子代理巡检隔离与单条干净命令规范**。
+- **`colab-sync`**：零依赖安全传码、两步启动与超时兜底 CLI。`push` 用标准库 `tarfile` 剔除 macOS xattr 告警并硬拦 `>20 MiB` 大数据误入 tar；`launch` 先传脚本核验字节数再 `setsid` 验活（杜绝 `cat && nohup ... &` 0 字节空文件）；`exec` 给 `colab exec` 套进程组硬超时防断连死挂。
+- **Agent Skill（`SKILL.md` + `references/`）**：规范总成本选卡、并行 10 分钟 `L4` 探路排雷、保活预装 `torch`/CUDA（Python 3.12 推理 venv、源码与数据解耦、鉴权拉权重）、`colab-sync` 后台运行、**T+5m 显存/吞吐压榨 + 10 分钟四维主动会诊巡检**（以任务完成为锚点不设单任务 CU 硬上限，自主标定阶段 ETA、热改瓶颈并从 ckpt 原地续跑），以及长会话中的**短子代理巡检隔离与单条干净命令规范**。
 
 ## 安装（个人单机）
 
@@ -71,7 +72,10 @@ colab-grab alice-sft --max-min 120 --eta-min 90 \
   --on-wake-fail hold
 colab-grab alice-eval --wake-agent claude --wake-session <session_id> --wake-workdir ~/my-project
 
-# 3. 更新进度、交接与同步
+# 3. 安全同步源码、两步后台启动与更新进度/交接
+colab-sync push -s alice-sft-g4 .                          # 零 xattr、默认排除 data/ 且限 20 MiB
+colab-sync launch -s alice-sft-g4 ./scripts/setup_run.sh   # 先校验字节数再 setsid 启动并验活
+colab-sync exec -s alice-sft-g4 --timeout 45 -f probe.py   # SSH 429 时带进程组硬超时兜底
 colab-board progress alice-sft --pct 65 --eta-min 25 --stage "step 325/500"
 colab-board progress alice-sft --pct 95 --eta-min 4 --phase sync --stage "hf sync"
 colab-board finish alice-sft --session alice-sft-g4 --allow-team
@@ -168,7 +172,7 @@ sudo COLAB_TEAM_BIN_DIR=/usr/local/bin \
 /srv/colab-team/repo/install.sh --link-only
 
 # 自检
-which colab colab-board colab-grab colab-team-dashboard
+which colab colab-board colab-grab colab-sync colab-team-dashboard
 colab-board whoami && colab usage && colab-board show
 
 # 管理员日后一键更新全服 Skill 与 CLI

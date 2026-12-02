@@ -2,12 +2,27 @@
 
 Keep storage secrets separate from your Colab account; inject via `stdin` or runtime env vars only.
 
-## 1. Source Code Sync (1-2s)
+## 1. Source Code Sync (1-2s, Source Only)
+
+Prefer `colab-sync push` — it builds a clean tarball via Python stdlib `tarfile` (zero macOS `LIBARCHIVE.xattr.*` warnings), excludes `data/`, logs, runs, checkpoints, and large binaries by default, and blocks accidental `>20 MiB` payloads before opening SSH:
 
 ```bash
-tar --exclude=.git --exclude=.venv --exclude=__pycache__ --exclude='*.pt' -czf - . \
-  | colab ssh -s <owner>-<task> -- 'mkdir -p /content/<owner>-<task> && tar -xzf - -C /content/<owner>-<task>'
+colab-sync push -s <owner>-<task> .                       # Defaults to /content/<owner>-<task>
+colab-sync push -s <owner>-<task> . --include data/tiny.json --max-mb 20
 ```
+
+Manual fallback (suppress macOS PAX xattr headers; `COPYFILE_DISABLE=1` alone still spams GNU `tar` warnings):
+
+```bash
+COPYFILE_DISABLE=1 tar --no-xattrs --no-mac-metadata \
+  --exclude=.git --exclude=.venv --exclude=__pycache__ \
+  --exclude=data --exclude=logs --exclude=runs --exclude='*.pt' --exclude='*.parquet' --exclude='*.jsonl' \
+  -czf - . \
+  | colab ssh -s <owner>-<task> -- 'mkdir -p /content/<owner>-<task> && tar --warning=no-unknown-keyword -xzf - -C /content/<owner>-<task>'
+```
+
+- **Never bundle `data/` into SSH tarballs** (especially raw splits). Stage datasets `>20 MB` offline at `0 CU` in cloud object storage and pull only processed splits inside Colab.
+- **Limit `colab upload`/`download` to `<10 MB` single files**: Upstream `ContentsClient` reads the whole file into memory as one Base64 JSON payload (`chunk=1`, +33% bloat) and fails or times out on large datasets and checkpoint bundles.
 
 ## 2. Cloud Object Storage
 
@@ -24,12 +39,13 @@ tar --exclude=.git --exclude=.venv --exclude=__pycache__ --exclude='*.pt' -czf -
 hf buckets create <org_or_user>/<bucket> --private --exist-ok
 hf sync ./sharded_data hf://buckets/<org_or_user>/<bucket>/<owner>/<task>/data
 
-# Pass fine-grained token via stdin (0600, wiped on VM stop)
+# Pass fine-grained HF token via stdin BEFORE weight/data pulls (0600, prevents anonymous Hub throttling)
 hf auth token | colab ssh -s <owner>-<task> -- 'mkdir -p ~/.cache/huggingface && umask 077 && cat > ~/.cache/huggingface/token'
 
-# Pull to /content SSD and sync checkpoints out (download locally after stopping VM)
+# Pull processed data onto /content SSD; filter unused weight formats with ignore_patterns
 command -v hf >/dev/null || uv pip install --system -q huggingface_hub
 hf sync hf://buckets/<org_or_user>/<bucket>/<owner>/<task>/data /content/data
+# snapshot_download(..., ignore_patterns=["*.gguf", "original/*", "*.msgpack"])
 hf sync /content/outputs hf://buckets/<org_or_user>/<bucket>/<owner>/<task>/outputs
 ```
 

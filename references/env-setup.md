@@ -20,6 +20,7 @@ PYEOF
 ## 2. Protect Preinstalled `torch` & CUDA
 
 - Always pass `--system` to `uv pip install` (no active `.venv`).
+- **Avoid `colab install` for heavy ML deps**: Upstream `colab install` runs unpinned `uv pip install --system` and silently falls back to unconstrained `pip install`, risking CUDA/PyTorch ABI breakage.
 - Never run global `-U` on requirements pulling `torch` (causes CUDA ABI mismatches). Pin preinstalled PyTorch first:
   ```bash
   python3 - << 'PYEOF' > /tmp/torch-pin.txt
@@ -39,14 +40,15 @@ PYEOF
 ## 3. Runtime Pitfalls
 
 - **`peft` vs `torchao`**: Incompatible preinstalled `torchao` triggers `ImportError` in `peft`. Uninstall (`uv pip uninstall --system torchao`) if unused, or upgrade to match and re-test imports.
-- **Isolate heavy stacks (`vllm`)**: Put `vllm` in a separate venv so system PyTorch stays intact:
+- **Isolate heavy inference stacks (`vllm` / `sglang`) on Python `3.12`**: Newer Colab images default to Python `3.13+`, where Rust/C++ deps (e.g. `outlines-core`) often lack cp313 wheels and fail with `error: can't find Rust compiler`. Pin `--python /usr/bin/python3.12` (or `--python 3.12`) for isolated serving venvs:
   ```bash
-  uv venv /content/.venv-vllm
-  uv pip install --python /content/.venv-vllm/bin/python vllm
-  /content/.venv-vllm/bin/python /content/proj/serve_or_eval.py
+  uv venv --python /usr/bin/python3.12 /content/.venv-serve
+  uv pip install --python /content/.venv-serve/bin/python vllm   # or "sglang[all]"
+  /content/.venv-serve/bin/python /content/proj/serve_or_eval.py
   ```
+- **Parallel detached setup**: Run independent setup tracks concurrently (system train deps + isolated serving venv + authenticated HF weight download) inside one setup script launched via `colab-sync launch -s <owner>-<task> setup.sh`. Never run long setup attached to foreground `colab ssh ... | tee` (a WebSocket drop kills the process), and never combine `cat > setup.sh && nohup ... &` in one `&&` chain (`&` binds looser than `&&`, leaving a 0-byte script).
 - **JIT warmup**: First-run Triton/FlashInfer compiles (especially Blackwell `G4`) keep CPU high and GPU low for minutes; check logs before killing.
-- **CUDA C++ extensions**: Confirm wheel fit via `--only-binary=:all:` (`flash-attn`, `bitsandbytes`, `causal-conv1d`); avoid long `nvcc` builds on billed GPUs.
+- **CUDA C++ extensions & fast-kernel check**: Confirm wheel fit via `--only-binary=:all:` (`flash-attn`, `bitsandbytes`, `causal-conv1d`); avoid long `nvcc` builds on billed GPUs, and verify critical fast kernels in the smoke test so slow pure-PyTorch fallbacks are caught early.
 - **Shared disk**: `/root/.cache` and `/content` share one volume. Delete finished model caches and keep >15% free:
   ```bash
   du -sh /root/.cache/huggingface /content/* 2>/dev/null

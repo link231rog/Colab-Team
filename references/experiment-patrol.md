@@ -13,10 +13,12 @@ Patrols exist to **diagnose bottlenecks, fix pipeline/stage bugs, and squeeze fu
 
 > **Short-context & clean-shell discipline**: When the parent session already carries large context (e.g. long research/coding threads), run each T+5m squeeze, 10m patrol, and remote sync/hot-patch inside a **fresh short-context subagent** — pass only `(session, repo_path, stage_map, baseline_metrics)` and return the one-line patrol verdict plus patch summary. Always invoke `colab ssh`, `colab sessions`, and `colab usage` as **separate single commands** without outer `;`, `&&`, or `|| true` chaining, avoiding repeated full-trajectory tool-safety re-audits and 5-10s stalls.
 
-Launch detached (`nohup`/`tmux`) over `colab ssh` (3600s proxy token):
+Launch detached via `colab-sync launch` (uploads script + verifies exact byte count in step 1, then launches via `setsid` + verifies PID liveness & log head in step 2; never mix stdin `cat > script` with `&` in one `&&` chain, and never attach long setup/runs to foreground `colab ssh ... | tee`):
 
 ```bash
-colab ssh -s <owner>-<task> -- 'nohup env PYTHONUNBUFFERED=1 python3 -u /content/<owner>-<task>/train.py > /content/run.log 2>&1 </dev/null & echo $! > /content/run.pid'
+colab-sync launch -s <owner>-<task> ./scripts/run_job.sh --remote-dir /content/<owner>-<task>
+# Or direct setsid for an already-synced remote script:
+colab ssh -s <owner>-<task> -- 'cd /content/<owner>-<task> && setsid env PYTHONUNBUFFERED=1 python3 -u train.py > /content/run.log 2>&1 </dev/null & echo $! > /content/run.pid; sleep 2; kill -0 $(cat /content/run.pid) && head -n 5 /content/run.log'
 ```
 
 ### Cadence 1 — `T+5m` Hardware & Pipeline Squeeze (Mandatory First Check)
@@ -25,7 +27,7 @@ colab ssh -s <owner>-<task> -- 'nohup env PYTHONUNBUFFERED=1 python3 -u /content
 - **Record self-calibrated baseline**: Measure steady `step/s` (or `tok/s`), VRAM/power, and remaining steps/items per stage; compute real task `ETA`, then update `colab-board progress`.
 
 ### Cadence 2 — Every `~10m` 4-Axis Diagnosis & Hot-Fix Patrol
-Run telemetry probe as clean separate commands (on SSH `429`, sleep 5s or use `colab exec -s <owner>-<task> -f ...`), inspect **both logs and current stage source code**, and score 4 axes:
+Run telemetry probe as clean separate commands (on SSH `429`, check `ps aux | grep <sess>` to avoid killing an interactive user terminal, wait 5s, or use `colab-sync exec -s <owner>-<task> --timeout 45 -f probe.py` so upstream `colab exec` init-cell stalls cannot hang indefinitely), inspect **both logs and current stage source code**, and score 4 axes:
 
 ```bash
 colab ssh -s <owner>-<task> -- bash -lc '

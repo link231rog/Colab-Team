@@ -41,9 +41,10 @@ Issues = "https://github.com/link231rog/Colab-Team/issues"
 [project.scripts]
 colab-board = "colab_board:main"
 colab-grab = "colab_grab:main"
+colab-sync = "colab_sync:main"
 colab-team-dashboard = "colab_tui:main"
 colab-top = "colab_tui:main"
 
 [tool.setuptools]
 package-dir = {"" = "scripts"}
-py-modules = ["colab_board", "colab_grab", "colab_tui"]
+py-modules = ["colab_board", "colab_grab", "colab_sync", "colab_tui"]

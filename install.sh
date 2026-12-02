@@ -52,7 +52,7 @@ if [[ "$MODE" == "--link-only" ]]; then
   exit 0
 fi
 
-chmod +x "$REPO_DIR/scripts/colab_board.py" "$REPO_DIR/scripts/colab_grab.py" "$REPO_DIR/scripts/colab_tui.py" 2>/dev/null || true
+chmod +x "$REPO_DIR/scripts/colab_board.py" "$REPO_DIR/scripts/colab_grab.py" "$REPO_DIR/scripts/colab_sync.py" "$REPO_DIR/scripts/colab_tui.py" 2>/dev/null || true
 mkdir -p "$BIN_DIR"
 
 if [[ "$MODE" == "--uv-tool" ]]; then
@@ -78,6 +78,13 @@ if [[ -r "\$ENV_FILE" ]]; then source "\$ENV_FILE"; fi
 exec "$PY_CLI" "$REPO_DIR/scripts/colab_grab.py" "\$@"
 EOF
 
+  cat > "$BIN_DIR/colab-sync" <<EOF
+#!/usr/bin/env bash
+ENV_FILE="\${COLAB_TEAM_ENV_FILE:-$DEFAULT_ENV_FILE}"
+if [[ -r "\$ENV_FILE" ]]; then source "\$ENV_FILE"; fi
+exec "$PY_CLI" "$REPO_DIR/scripts/colab_sync.py" "\$@"
+EOF
+
   if [[ -n "$SHARED_PY" ]]; then
     cat > "$BIN_DIR/colab-team-dashboard" <<EOF
 #!/usr/bin/env bash
@@ -98,7 +105,7 @@ EOF
   fi
 
   ln -sf "$BIN_DIR/colab-team-dashboard" "$BIN_DIR/colab-top"
-  chmod +x "$BIN_DIR/colab-board" "$BIN_DIR/colab-grab" "$BIN_DIR/colab-team-dashboard"
+  chmod +x "$BIN_DIR/colab-board" "$BIN_DIR/colab-grab" "$BIN_DIR/colab-sync" "$BIN_DIR/colab-team-dashboard"
 fi
 
 if [[ "${COLAB_TEAM_SKIP_SKILL:-0}" != "1" ]]; then
@@ -108,6 +115,7 @@ fi
 echo "Installed Colab-Team CLI commands:"
 echo "  colab-board"
 echo "  colab-grab"
+echo "  colab-sync"
 echo "  colab-team-dashboard (alias: colab-top)"
 if [[ ":$PATH:" != *":$BIN_DIR:"* ]]; then
   echo "NOTE: Add $BIN_DIR to your PATH (e.g. export PATH=\"\$HOME/.local/bin:\$PATH\")."

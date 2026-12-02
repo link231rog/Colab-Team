@@ -20,9 +20,10 @@ jobs:
         run: python -m pip install --upgrade pip && pip install ".[dev]"
       - name: Verify entrypoints and syntax
         run: |
-          python -m py_compile scripts/colab_board.py scripts/colab_grab.py scripts/colab_tui.py
+          python -m py_compile scripts/colab_board.py scripts/colab_grab.py scripts/colab_sync.py scripts/colab_tui.py
           colab-board --help > /dev/null
           colab-grab --help > /dev/null
+          colab-sync --help > /dev/null
           colab-team-dashboard --help > /dev/null
           colab-top --help > /dev/null
       - name: Run test suite
