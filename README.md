@@ -34,7 +34,7 @@ flowchart LR
 - **`colab-team-dashboard` (alias `colab-top`)**: Read-only Textual UI (never allocates, stops, or SSH-probes peers). Shows live CU balance, burn rate, runway, resolved `[?]` rows, progress bars, wait queue, and your own `nvidia-smi` telemetry + log tail.
 - **`colab-grab`**: Stdlib-only multi-pool grabber. Filters `eligibleGpus`, probes `G4` + `A100 --high-mem`, checks warm handoffs every 5s during backoff/cooldown, and runs `--wake-agent codex|codex-queue|claude`, redacted Slack/Feishu/DingTalk webhooks, or `--wake-cmd`.
 - **`colab-board`**: Stdlib-only `flock`-backed task board (`wait`, `claim`, `progress`, `finish`, `reap`, `sync`).
-- **`colab-sync`**: Stdlib-only safe sync, 2-step launcher, and bounded exec CLI. `push` streams clean source tarballs via Python `tarfile` (zero macOS xattr noise, excludes `data/` and enforces a 20 MiB cap); `launch` verifies uploaded script byte count before `setsid` + liveness check (eliminating `cat && nohup ... &` 0-byte bugs); `exec` wraps `colab exec` in an OS process-group timeout.
+- **`colab-sync`**: Stdlib-only safe sync, 2-step launcher, bounded exec, and JIT cache CLI. `push` streams clean source tarballs via Python `tarfile` (zero macOS xattr noise, excludes `data/` and enforces a 20 MiB cap); `launch` verifies uploaded script byte count before `setsid` + liveness check (eliminating `cat && nohup ... &` 0-byte bugs); `exec` wraps `colab exec` in an OS process-group timeout; `jit-key`/`jit-save`/`jit-load` persist arch+ABI-keyed Triton/FlashInfer/TVM-FFI caches via object storage to skip 5-7m cold `nvcc` compiles.
 - **Agent Skill (`SKILL.md` + `references/`)**: Rules for total-CU tier selection, parallel 10m `L4` pilots, preserving preinstalled `torch`/CUDA (Python 3.12 serving venvs, source/data separation, authenticated model pulls), detached `colab-sync` runs, **active T+5m squeeze + 10m diagnostic patrols** (task-anchored without per-task CU caps, self-calibrating stage ETA, hot-fixing bottlenecks, and resuming in place from checkpoints), and **short-context / clean-shell isolation** for remote patrol loops.
 
 ## Installation (Single Machine)
@@ -76,6 +76,7 @@ colab-grab alice-eval --wake-agent claude --wake-session <session_id> --wake-wor
 colab-sync push -s alice-sft-g4 .                          # Zero xattrs, excludes data/, 20 MiB cap
 colab-sync launch -s alice-sft-g4 ./scripts/setup_run.sh   # Byte-verified upload + setsid + liveness check
 colab-sync exec -s alice-sft-g4 --timeout 45 -f probe.py   # Hard-timeout fallback on SSH 429
+colab-sync jit-load -s alice-sft-g4 --remote hf://buckets/org/cache/jit --pkg sglang  # Restore arch-keyed JIT cache
 colab-board progress alice-sft --pct 65 --eta-min 25 --stage "step 325/500"
 colab-board progress alice-sft --pct 95 --eta-min 4 --phase sync --stage "hf sync"
 colab-board finish alice-sft --session alice-sft-g4 --allow-team

@@ -684,4 +684,64 @@ exit 0
     assert dt < 5.0
 
 
+def test_colab_sync_jit_key_save_and_load_miss_hit(tmp_path: Path) -> None:
+    calls = tmp_path / "jit_calls.txt"
+    fake_bin = _make_fake_colab(
+        tmp_path,
+        f"""
+echo "$@" >> "{calls}"
+if echo "$*" | grep -q "COLAB_JIT_KEY"; then
+  echo "COLAB_JIT_KEY sm80-cu130-py312-sglang1.0.0"
+  exit 0
+fi
+if echo "$*" | grep -q "COLAB_JIT_SAVED"; then
+  echo "COLAB_JIT_SAVED 52428800 3"
+  exit 0
+fi
+if echo "$*" | grep -q "COLAB_JIT_LOADED"; then
+  if echo "$*" | grep -q "miss-key"; then
+    echo "COLAB_JIT_MISS"
+  else
+    echo "COLAB_JIT_LOADED 52428800"
+  fi
+  exit 0
+fi
+exit 0
+""",
+    )
+    env = {**os.environ, "PATH": f"{fake_bin}:{os.environ['PATH']}", "COLAB_OWNER": "alice"}
+
+    # 1) Auto-probed ABI key
+    r_key = _run_py(SCRIPTS_DIR / "colab_sync.py", ["jit-key", "-s", "alice-sft-a100", "--pkg", "sglang"], env)
+    assert r_key.returncode == 0, r_key.stderr
+    assert r_key.stdout.strip() == "sm80-cu130-py312-sglang1.0.0"
+
+    # 2) Save to HF Buckets uses arch-keyed path
+    r_save = _run_py(
+        SCRIPTS_DIR / "colab_sync.py",
+        ["jit-save", "-s", "alice-sft-a100", "--remote", "hf://buckets/org/cache/jit", "--pkg", "sglang"],
+        env,
+    )
+    assert r_save.returncode == 0, r_save.stderr
+    assert "JIT_SAVED key=sm80-cu130-py312-sglang1.0.0 dirs=3 size=50.00MiB" in r_save.stdout
+
+    # 3) Load hit & clean rc=0 miss fallback
+    r_hit = _run_py(
+        SCRIPTS_DIR / "colab_sync.py",
+        ["jit-load", "-s", "alice-sft-a100", "--remote", "hf://buckets/org/cache/jit", "--key", "sm80-cu130-py312-sglang1.0.0"],
+        env,
+    )
+    assert r_hit.returncode == 0, r_hit.stderr
+    assert "JIT_LOADED key=sm80-cu130-py312-sglang1.0.0 size=50.00MiB" in r_hit.stdout
+
+    r_miss = _run_py(
+        SCRIPTS_DIR / "colab_sync.py",
+        ["jit-load", "-s", "alice-sft-a100", "--remote", "gs://my-bucket/jit", "--key", "miss-key"],
+        env,
+    )
+    assert r_miss.returncode == 0, r_miss.stderr
+    assert "JIT_CACHE_MISS key=miss-key" in r_miss.stdout
+
+
+
 

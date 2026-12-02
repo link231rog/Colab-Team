@@ -22,8 +22,10 @@ colab ssh -s <owner>-<task> -- 'cd /content/<owner>-<task> && setsid env PYTHONU
 ```
 
 ### Cadence 1 — `T+5m` Hardware & Pipeline Squeeze (Mandatory First Check)
-5 minutes after full-scale launch, inspect telemetry + logs + training code:
-- **Squeeze unused VRAM & compute (iso-semantics)**: If VRAM free `>35%` (e.g. `<60 GiB` on 96 GB `G4`) or GPU util/power sags, raise `micro_batch` and lower `grad_accum` by the **same factor** (keeping global effective batch & optimization dynamics identical), increase eval batch size, tune `num_workers`/`pin_memory`/`prefetch_factor`, stage `.parquet` to `/content` SSD, and cap eval/save wall-time share to `<15%`. Save/restart immediately while sunk cost is `<5m`.
+5 minutes after full-scale launch, inspect telemetry + logs + training/serving code:
+- **Squeeze unused VRAM & compute (iso-semantics)**:
+  - **Training**: If VRAM free `>35%` (e.g. `<60 GiB` on 96 GB `G4`) or GPU util/power sags, raise `micro_batch` and lower `grad_accum` by the **same factor** (keeping global effective batch & optimization dynamics identical), increase eval batch size, tune `num_workers`/`pin_memory`/`prefetch_factor`, stage `.parquet` to `/content` SSD, and cap eval/save wall-time share to `<15%`.
+  - **Pure-inference / precompute stages**: Do not reserve 40%+ empty VRAM for a training model that has not loaded yet — raise static serving VRAM to `0.85-0.90` (and raise hybrid SSM/Mamba state ratios if `#running-req` is capped while `#queue-req > 0`). Check serving logs for `#cached-token: 0` and sort/group requests by shared prompt prefix to unlock Radix/KV prefix caching; trim CUDA graph capture bounds to actual concurrency (`bs` / prompt len) instead of capturing unused shapes. Save/restart immediately while sunk cost is `<5m`.
 - **Record self-calibrated baseline**: Measure steady `step/s` (or `tok/s`), VRAM/power, and remaining steps/items per stage; compute real task `ETA`, then update `colab-board progress`.
 
 ### Cadence 2 — Every `~10m` 4-Axis Diagnosis & Hot-Fix Patrol
@@ -65,7 +67,7 @@ colab usage
 
 | Diagnosis | Evidence | Autonomous Action (Keep Scarce GPU) | Boundary / Escalation |
 | :--- | :--- | :--- | :--- |
-| **Underutilized 80G+ GPU** (`VRAM <65%` or low power/step rate) | `nvidia-smi`, `dt/step`, batch/worker config | Save ckpt, scale `micro_batch`↑ + `grad_accum`↓ (same global batch), raise eval batch/`num_workers`, resume | Only skip if `<15m` left (`saved < 3x restart`) |
+| **Underutilized 80G+ GPU** (`VRAM <65%`, `#queue-req > 0` with capped concurrency, or `#cached-token: 0`) | `nvidia-smi`, `dt/step`, serving queue/prefix-cache & batch config | Training: save ckpt, scale `micro_batch`↑ + `grad_accum`↓ (same global batch), raise `num_workers`. Pure inference: raise static VRAM (`0.85-0.90`) + state-cache ratio, group requests by shared prefix, trim oversized CUDA graph bounds, resume | Only skip if `<15m` left (`saved < 3x restart`) |
 | **Eval / save / sync bottleneck (`>15%` wall time)** | Timestamps around eval/save/upload in `run.log` | Subsample/shard intermediate eval, raise eval batch, switch uploads to async background, resume | Keep full eval for final checkpoint |
 | **Throughput decay (`step/s` down `>20%`) or `GPU <30%`** | Growing step time, disk/FUSE I/O, host RAM swap | Check memory leaks/growing history lists, copy `.parquet` to `/content` SSD, fix bottleneck & resume | Inspect `dmesg`/CPU throttling |
 | **Stage handoff bug / bad output / `Killed` / OOM** | Stage output files, traceback, `dmesg` | Push intact ckpt, fix stage script / lower `micro_batch` + raise `grad_accum` / enable grad ckpt, resume | Never `colab stop` on code/OOM faults |

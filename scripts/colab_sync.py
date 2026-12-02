@@ -1,15 +1,18 @@
 #!/usr/bin/env python3
-"""Colab-Team safe code sync, 2-step detached launcher, and bounded exec (stdlib only).
+"""Colab-Team safe code sync, 2-step detached launcher, bounded exec, and JIT cache CLI (stdlib only).
 
 Prevents the highest-frequency Colab environment & transfer pitfalls:
-  - `push`  : Streams clean source tarballs via stdlib `tarfile` (zero macOS xattr
-              warnings), excluding `data/`, logs, runs, checkpoints, and large
-              binary formats by default, with a hard payload size cap (default 20 MiB).
-  - `launch`: Uploads a local script in step 1 with exact remote byte-count check
-              (eliminating 0-byte scripts from `cat && nohup ... &` precedence bugs),
-              then starts detached via `setsid` in step 2 with liveness + log check.
-  - `exec`  : Wraps `colab exec` in an OS-level process-group timeout so upstream
-              init-cell WebSocket stalls cannot hang indefinitely.
+  - `push`    : Streams clean source tarballs via stdlib `tarfile` (zero macOS xattr
+                warnings), excluding `data/`, logs, runs, checkpoints, and large
+                binary formats by default, with a hard payload size cap (default 20 MiB).
+  - `launch`  : Uploads a local script in step 1 with exact remote byte-count check
+                (eliminating 0-byte scripts from `cat && nohup ... &` precedence bugs),
+                then starts detached via `setsid` in step 2 with liveness + log check.
+  - `exec`    : Wraps `colab exec` in an OS-level process-group timeout so upstream
+                init-cell WebSocket stalls cannot hang indefinitely.
+  - `jit-key` / `jit-save` / `jit-load`: Persists and restores architecture-keyed
+                (`sm<CC>-cu<ver>-py<xy>-<pkg><ver>`) Triton/FlashInfer/TVM-FFI/Torch
+                JIT caches via cloud object storage to skip 5-7m cold `nvcc` stalls.
 """
 
 from __future__ import annotations
@@ -19,6 +22,7 @@ import fnmatch
 import io
 import os
 from pathlib import Path
+import re
 import shlex
 import signal
 import subprocess
@@ -404,10 +408,203 @@ def cmd_exec(args: argparse.Namespace) -> int:
                 pass
 
 
+DEFAULT_JIT_CACHE_DIRS = (
+    "/root/.triton/cache",
+    "/root/.cache/flashinfer",
+    "/root/.cache/tvm_ffi",
+    "/root/.cache/torch_extensions",
+    "/root/.cache/sglang",
+    "/root/.cache/vllm",
+    "/tmp/torchinductor_root",
+)
+
+JIT_KEY_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def _sanitize_key_part(raw: str) -> str:
+    return re.sub(r"[^A-Za-z0-9._-]+", "", raw.strip()).strip("._-") or "unknown"
+
+
+def _probe_remote_jit_key(sess: str, *, remote_python: str = "python3", pkg: str = "torch", tag: str = "") -> str:
+    """Query GPU SM arch, CUDA, Python, and target package version inside the VM."""
+    py_probe = (
+        "import importlib.metadata as m, re, subprocess, sys; "
+        "cc = 'cpu'; "
+        "try:\n"
+        "  out = subprocess.check_output(['nvidia-smi','--query-gpu=compute_cap','--format=csv,noheader'], text=True).strip().splitlines()[0].strip()\n"
+        "  cc = 'sm' + out.replace('.', '') if out else 'cpu'\n"
+        "except Exception: pass\n"
+        "cu = 'nocuda'\n"
+        "try:\n"
+        "  import torch\n"
+        "  if getattr(torch.version, 'cuda', None): cu = 'cu' + str(torch.version.cuda).replace('.', '')\n"
+        "except Exception: pass\n"
+        "if cu == 'nocuda':\n"
+        "  try:\n"
+        "    nv = subprocess.check_output(['nvcc','--version'], text=True)\n"
+        "    mm = re.search(r'release\\s+(\\d+)\\.(\\d+)', nv)\n"
+        "    if mm: cu = f'cu{mm.group(1)}{mm.group(2)}'\n"
+        "  except Exception: pass\n"
+        f"pkg = {pkg!r}\n"
+        "ver = 'none'\n"
+        "try: ver = m.version(pkg)\n"
+        "except Exception: pass\n"
+        "pyv = f'py{sys.version_info.major}{sys.version_info.minor}'\n"
+        "print('COLAB_JIT_KEY', f'{cc}-{cu}-{pyv}-{pkg}{ver}')\n"
+    )
+    remote_cmd = f"{shlex.quote(remote_python)} -c {shlex.quote(py_probe)}"
+    r = subprocess.run(cb.colab_cmd("ssh", "-s", sess, "--", remote_cmd), capture_output=True, text=True, timeout=30)
+    if r.returncode != 0:
+        raise SystemExit(f"ERROR: failed to probe remote JIT key (rc={r.returncode}): {r.stderr.strip()}")
+    key = ""
+    for ln in r.stdout.splitlines():
+        if ln.startswith("COLAB_JIT_KEY "):
+            key = _sanitize_key_part(ln.split(" ", 1)[1])
+    if not key:
+        raise SystemExit(f"ERROR: could not parse remote JIT key from output: {r.stdout.strip()!r}")
+    if tag:
+        key = f"{key}-{_sanitize_key_part(tag)}"
+    return key
+
+
+def _resolve_jit_key(args: argparse.Namespace, sess: str) -> str:
+    if getattr(args, "key", None):
+        key = args.key.strip()
+        if not JIT_KEY_RE.fullmatch(key):
+            raise SystemExit(f"ERROR: invalid --key {key!r} (allowed: [A-Za-z0-9._-]+)")
+        return key
+    return _probe_remote_jit_key(sess, remote_python=args.python, pkg=args.pkg, tag=args.tag or "")
+
+
+def _validate_remote_uri(uri: str) -> str:
+    clean = uri.strip().rstrip("/")
+    if not (clean.startswith(("hf://buckets/", "gs://", "s3://")) or ":" in clean):
+        raise SystemExit(
+            f"ERROR: unsupported --remote URI {uri!r}. Expected hf://buckets/..., gs://..., s3://..., or rclone remote:path"
+        )
+    return clean
+
+
+def _build_remote_store_cmds(remote_uri: str, key: str, tar_path: str) -> tuple[str, str]:
+    """Return (upload_shell_cmd, download_shell_cmd) to execute inside the Colab VM."""
+    target_prefix = f"{remote_uri}/{key}"
+    target_obj = f"{target_prefix}/jit_cache.tar.gz"
+    q_tar = shlex.quote(tar_path)
+    q_prefix = shlex.quote(target_prefix)
+    q_obj = shlex.quote(target_obj)
+    stage_dir = f"/tmp/colab_jit_stage_{key}"
+    q_stage = shlex.quote(stage_dir)
+    q_stage_file = shlex.quote(f"{stage_dir}/jit_cache.tar.gz")
+
+    if remote_uri.startswith("hf://buckets/"):
+        up = (
+            f"rm -rf {q_stage} && mkdir -p {q_stage} && mv {q_tar} {q_stage_file} && "
+            f"(command -v hf >/dev/null || uv pip install --system -q huggingface_hub) && "
+            f"hf sync {q_stage} {q_prefix} && rm -rf {q_stage}"
+        )
+        dn = (
+            f"rm -rf {q_stage} && mkdir -p {q_stage} && "
+            f"(command -v hf >/dev/null || uv pip install --system -q huggingface_hub) && "
+            f"hf sync {q_prefix} {q_stage} && [ -s {q_stage_file} ] && mv {q_stage_file} {q_tar}; "
+            f"rm -rf {q_stage}"
+        )
+        return up, dn
+    if remote_uri.startswith("gs://"):
+        return f"gcloud storage cp {q_tar} {q_obj}", f"gcloud storage cp {q_obj} {q_tar} && [ -s {q_tar} ]"
+    if remote_uri.startswith("s3://"):
+        up = f"(command -v rclone >/dev/null && rclone copyto {q_tar} {q_obj}) || aws s3 cp {q_tar} {q_obj}"
+        dn = f"((command -v rclone >/dev/null && rclone copyto {q_obj} {q_tar}) || aws s3 cp {q_obj} {q_tar}) && [ -s {q_tar} ]"
+        return up, dn
+    # Generic rclone remote (e.g. r2:my-bucket/jit-cache)
+    return f"rclone copyto {q_tar} {q_obj}", f"rclone copyto {q_obj} {q_tar} && [ -s {q_tar} ]"
+
+
+def cmd_jit_key(args: argparse.Namespace) -> int:
+    sess = _check_session_owner(args.session)
+    print(_probe_remote_jit_key(sess, remote_python=args.python, pkg=args.pkg, tag=args.tag or ""))
+    return 0
+
+
+def cmd_jit_save(args: argparse.Namespace) -> int:
+    sess = _check_session_owner(args.session)
+    remote_uri = _validate_remote_uri(args.remote)
+    key = _resolve_jit_key(args, sess)
+    dirs = list(DEFAULT_JIT_CACHE_DIRS) + [d.strip() for d in (args.extra_dir or []) if d.strip()]
+    tar_path = f"/tmp/colab_jit_{key}.tar.gz"
+    up_cmd, _ = _build_remote_store_cmds(remote_uri, key, tar_path)
+
+    q_dirs = " ".join(shlex.quote(d) for d in dirs)
+    q_tar = shlex.quote(tar_path)
+    remote_script = (
+        f"set -e; EXISTING=(); "
+        f"for d in {q_dirs}; do if [ -d \"$d\" ] && [ -n \"$(ls -A \"$d\" 2>/dev/null)\" ]; then EXISTING+=(\"${{d#/}}\"); fi; done; "
+        f"if [ ${{#EXISTING[@]}} -eq 0 ]; then echo 'COLAB_JIT_EMPTY'; exit 0; fi; "
+        f"tar --ignore-failed-read -czf {q_tar} -C / \"${{EXISTING[@]}}\"; "
+        f"BYTES=$(wc -c < {q_tar}); "
+        f"{up_cmd}; rm -f {q_tar}; "
+        f"echo \"COLAB_JIT_SAVED $BYTES ${{#EXISTING[@]}}\""
+    )
+    cmd = cb.colab_cmd("ssh", "-s", sess, "--", f"bash -lc {shlex.quote(remote_script)}")
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=args.timeout)
+    if r.returncode != 0:
+        print(f"ERROR: jit-save failed (rc={r.returncode}): {r.stderr.strip() or r.stdout.strip()}", file=sys.stderr)
+        return r.returncode or 1
+
+    for ln in r.stdout.splitlines():
+        if ln.strip() == "COLAB_JIT_EMPTY":
+            print(f"JIT_EMPTY key={key} (no populated JIT cache dirs found)", file=sys.stderr)
+            return 1
+        if ln.startswith("COLAB_JIT_SAVED "):
+            parts = ln.split()
+            sz_mib = int(parts[1]) / (1024 * 1024) if len(parts) >= 2 and parts[1].isdigit() else 0.0
+            n_dirs = parts[2] if len(parts) >= 3 else "?"
+            print(f"JIT_SAVED key={key} dirs={n_dirs} size={sz_mib:.2f}MiB remote={remote_uri}/{key}")
+            return 0
+    print(f"JIT_SAVED key={key} remote={remote_uri}/{key}")
+    return 0
+
+
+def cmd_jit_load(args: argparse.Namespace) -> int:
+    sess = _check_session_owner(args.session)
+    remote_uri = _validate_remote_uri(args.remote)
+    key = _resolve_jit_key(args, sess)
+    tar_path = f"/tmp/colab_jit_{key}.tar.gz"
+    _, dn_cmd = _build_remote_store_cmds(remote_uri, key, tar_path)
+
+    q_tar = shlex.quote(tar_path)
+    remote_script = (
+        f"rm -f {q_tar}; "
+        f"if ({dn_cmd}) >/dev/null 2>&1 && [ -s {q_tar} ]; then "
+        f"  BYTES=$(wc -c < {q_tar}); "
+        f"  tar --warning=no-unknown-keyword -xzf {q_tar} -C / && rm -f {q_tar} && "
+        f"  echo \"COLAB_JIT_LOADED $BYTES\"; "
+        f"else "
+        f"  rm -f {q_tar}; echo 'COLAB_JIT_MISS'; "
+        f"fi"
+    )
+    cmd = cb.colab_cmd("ssh", "-s", sess, "--", f"bash -lc {shlex.quote(remote_script)}")
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=args.timeout)
+    if r.returncode != 0:
+        print(f"ERROR: jit-load failed (rc={r.returncode}): {r.stderr.strip() or r.stdout.strip()}", file=sys.stderr)
+        return r.returncode or 1
+
+    for ln in r.stdout.splitlines():
+        if ln.startswith("COLAB_JIT_LOADED "):
+            parts = ln.split()
+            sz_mib = int(parts[1]) / (1024 * 1024) if len(parts) >= 2 and parts[1].isdigit() else 0.0
+            print(f"JIT_LOADED key={key} size={sz_mib:.2f}MiB remote={remote_uri}/{key}")
+            return 0
+        if ln.strip() == "COLAB_JIT_MISS":
+            print(f"JIT_CACHE_MISS key={key} remote={remote_uri}/{key}")
+            return 0
+    print(f"JIT_CACHE_MISS key={key} remote={remote_uri}/{key}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         prog="colab-sync",
-        description="Safe source sync (zero xattr, size-guarded), 2-step setsid launch, and hard-timeout colab exec",
+        description="Safe source sync (zero xattr, size-guarded), 2-step setsid launch, bounded exec, and JIT cache CLI",
     )
     sub = ap.add_subparsers(dest="cmd", required=True)
 
@@ -443,6 +640,34 @@ def build_parser() -> argparse.ArgumentParser:
     p_exec.add_argument("--timeout", type=float, default=45.0, help="Timeout passed to colab exec (default: 45)")
     p_exec.add_argument("--grace", type=float, default=15.0, help="Extra seconds before hard SIGKILL (default: 15)")
     p_exec.set_defaults(func=cmd_exec)
+
+    p_jk = sub.add_parser("jit-key", help="Print deterministic ABI key (sm<CC>-cu<ver>-py<xy>-<pkg><ver>) for a VM")
+    p_jk.add_argument("-s", "--session", required=True, help="Target Colab session name")
+    p_jk.add_argument("--python", default="python3", help="Remote Python interpreter to inspect (default: python3)")
+    p_jk.add_argument("--pkg", default="torch", help="Package version included in ABI key (default: torch)")
+    p_jk.add_argument("--tag", default="", help="Optional extra cache suffix")
+    p_jk.set_defaults(func=cmd_jit_key)
+
+    p_js = sub.add_parser("jit-save", help="Archive and upload populated JIT kernel caches keyed by GPU arch + ABI")
+    p_js.add_argument("-s", "--session", required=True, help="Target Colab session name")
+    p_js.add_argument("--remote", required=True, help="Remote prefix (hf://buckets/..., gs://..., s3://..., or rclone remote:path)")
+    p_js.add_argument("--key", default=None, help="Explicit ABI key (auto-probed if omitted)")
+    p_js.add_argument("--python", default="python3", help="Remote Python interpreter for auto-probe (default: python3)")
+    p_js.add_argument("--pkg", default="torch", help="Package version for auto-probe (default: torch)")
+    p_js.add_argument("--tag", default="", help="Optional extra cache suffix")
+    p_js.add_argument("--extra-dir", action="append", default=[], help="Additional remote cache dir to archive")
+    p_js.add_argument("--timeout", type=float, default=300.0, help="SSH timeout seconds (default: 300)")
+    p_js.set_defaults(func=cmd_jit_save)
+
+    p_jl = sub.add_parser("jit-load", help="Restore matching architecture-keyed JIT kernel cache (exits 0 on miss)")
+    p_jl.add_argument("-s", "--session", required=True, help="Target Colab session name")
+    p_jl.add_argument("--remote", required=True, help="Remote prefix (hf://buckets/..., gs://..., s3://..., or rclone remote:path)")
+    p_jl.add_argument("--key", default=None, help="Explicit ABI key (auto-probed if omitted)")
+    p_jl.add_argument("--python", default="python3", help="Remote Python interpreter for auto-probe (default: python3)")
+    p_jl.add_argument("--pkg", default="torch", help="Package version for auto-probe (default: torch)")
+    p_jl.add_argument("--tag", default="", help="Optional extra cache suffix")
+    p_jl.add_argument("--timeout", type=float, default=300.0, help="SSH timeout seconds (default: 300)")
+    p_jl.set_defaults(func=cmd_jit_load)
 
     return ap
 

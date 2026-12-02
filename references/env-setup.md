@@ -47,8 +47,14 @@ PYEOF
   /content/.venv-serve/bin/python /content/proj/serve_or_eval.py
   ```
 - **Parallel detached setup**: Run independent setup tracks concurrently (system train deps + isolated serving venv + authenticated HF weight download) inside one setup script launched via `colab-sync launch -s <owner>-<task> setup.sh`. Never run long setup attached to foreground `colab ssh ... | tee` (a WebSocket drop kills the process), and never combine `cat > setup.sh && nohup ... &` in one `&&` chain (`&` binds looser than `&&`, leaving a 0-byte script).
-- **JIT warmup**: First-run Triton/FlashInfer compiles (especially Blackwell `G4`) keep CPU high and GPU low for minutes; check logs before killing.
-- **CUDA C++ extensions & fast-kernel check**: Confirm wheel fit via `--only-binary=:all:` (`flash-attn`, `bitsandbytes`, `causal-conv1d`); avoid long `nvcc` builds on billed GPUs, and verify critical fast kernels in the smoke test so slow pure-PyTorch fallbacks are caught early.
+- **JIT warmup & persistent arch-keyed JIT cache**: First-run Triton / FlashInfer / TVM-FFI `nvcc` compiles (especially FP8 Marlin on `A100` `sm_80` or Blackwell `G4` `sm_120`) can stall cold boots for 5-7m at 0% GPU util. Persist compiled caches keyed by `(sm_arch, cuda, py, pkg_ver)` to object storage once warm, and restore on future cold VMs (`jit-load` exits `0` cleanly on miss):
+  ```bash
+  # Restore before engine/train boot (safe no-op on first run or after CUDA/version bump)
+  colab-sync jit-load -s <owner>-<task> --remote hf://buckets/<org>/<bucket>/jit_cache --pkg sglang
+  # Save once warm (auto-keys sm<CC>-cu<ver>-py<xy>-<pkg><ver> to prevent cross-arch ABI mismatch)
+  colab-sync jit-save -s <owner>-<task> --remote hf://buckets/<org>/<bucket>/jit_cache --pkg sglang
+  ```
+- **CUDA C++ extensions & fast-kernel check**: Probe prebuilt wheel fit via `uv pip install --system --dry-run --only-binary=:all: <pkg>` (`flash-attn`, `bitsandbytes`, `causal-conv1d`); avoid long `nvcc` builds on billed GPUs, and verify fast kernels in the smoke test (especially `causal_conv1d` / `flash_linear_attention` for hybrid linear-attention models so runs do not silently fall back to slow reference PyTorch).
 - **Shared disk**: `/root/.cache` and `/content` share one volume. Delete finished model caches and keep >15% free:
   ```bash
   du -sh /root/.cache/huggingface /content/* 2>/dev/null
