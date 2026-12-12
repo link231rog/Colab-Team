@@ -52,7 +52,7 @@ if [[ "$MODE" == "--link-only" ]]; then
   exit 0
 fi
 
-chmod +x "$REPO_DIR/scripts/colab_board.py" "$REPO_DIR/scripts/colab_grab.py" "$REPO_DIR/scripts/colab_sync.py" "$REPO_DIR/scripts/colab_tui.py" 2>/dev/null || true
+chmod +x "$REPO_DIR/scripts/colab_board.py" "$REPO_DIR/scripts/colab_grab.py" "$REPO_DIR/scripts/colab_shim.py" "$REPO_DIR/scripts/colab_sync.py" "$REPO_DIR/scripts/colab_tui.py" 2>/dev/null || true
 mkdir -p "$BIN_DIR"
 
 if [[ "$MODE" == "--uv-tool" ]]; then
@@ -117,6 +117,7 @@ echo "  colab-board"
 echo "  colab-grab"
 echo "  colab-sync"
 echo "  colab-team-dashboard (alias: colab-top)"
+echo "  multi-account setup: colab-board account add <name> (also installs colab routing shim)"
 if [[ ":$PATH:" != *":$BIN_DIR:"* ]]; then
   echo "NOTE: Add $BIN_DIR to your PATH (e.g. export PATH=\"\$HOME/.local/bin:\$PATH\")."
 fi

@@ -55,7 +55,18 @@ PYEOF
   colab-sync jit-save -s <owner>-<task> --remote hf://buckets/<org>/<bucket>/jit_cache --pkg sglang
   ```
 - **CUDA C++ extensions & fast-kernel check**: Probe prebuilt wheel fit via `uv pip install --system --dry-run --only-binary=:all: <pkg>` (`flash-attn`, `bitsandbytes`, `causal-conv1d`); avoid long `nvcc` builds on billed GPUs, and verify fast kernels in the smoke test (especially `causal_conv1d` / `flash_linear_attention` for hybrid linear-attention models so runs do not silently fall back to slow reference PyTorch).
-- **Shared disk**: `/root/.cache` and `/content` share one volume. Delete finished model caches and keep >15% free:
+- **Multi-project warm co-residency & strict shared-VM isolation (zero-reinstall task alternation)**: High-tier VMs (`G4` / `A100-HM`) ship with ~236 GB SSD and ~177 GB RAM — enough to keep **multiple personal or team projects pre-loaded side by side** on the same warm VM so alternating tasks via `colab-board yield` never waste time reinstalling dependencies or re-downloading weights. Enforce **4 isolation boundaries** on every shared/borrowed VM:
+  1. **Workspace & logs**: Keep ALL project code, logs, checkpoints, SQLite DBs, PID files, and temp files strictly inside `/content/<owner>-<task>` (`export TMPDIR=/content/<owner>-<task>/tmp`, log to `/content/<owner>-<task>/run.log`). Never write loose files to `/content/` root.
+  2. **Per-project venvs (no global mutation)**: Create an isolated venv per project under `/content/venvs/<owner>-<project>` (Python `3.12` for `vllm`/`sglang`), leaving system Python untouched on borrowed VMs:
+     ```bash
+     uv venv --python /usr/bin/python3.12 /content/venvs/<owner>-<project>
+     uv pip install --python /content/venvs/<owner>-<project>/bin/python <deps>
+     export HF_HOME=/content/hf_cache HF_TOKEN_PATH="$HOME/.cache/huggingface/token" TMPDIR=/content/<owner>-<task>/tmp
+     mkdir -p /content/hf_cache /content/jit_cache /content/<owner>-<task>/tmp
+     ```
+  3. **Shared read-only caches only (pin `HF_TOKEN_PATH`!)**: Share content-addressed `/content/hf_cache/hub` and arch-keyed `/content/jit_cache` across projects; **always export `HF_TOKEN_PATH="$HOME/.cache/huggingface/token"` alongside `HF_HOME=/content/hf_cache`** (otherwise `huggingface_hub` redirects token lookup to missing `/content/hf_cache/token` and falls back to unauthenticated rate-limited requests). `colab-sync launch`, `watch-sync`, and `prestage` automatically inject your local token into `~/.cache/huggingface/token` (`0600`) via stdin and pin `HF_TOKEN_PATH` (or run `colab-sync auth-hf -s <sess>` for ad-hoc SSH; pass `--no-hf-auth` to opt out). Never store credentials in shared dirs (scrub `HF_TOKEN`, `.netrc`, and `~/.cache/huggingface/token` before `yield`/`finish` on shared boards).
+  4. **Process & disk hygiene**: Track your own PIDs in `/content/<owner>-<task>/*.pid` and kill **only your own processes** before `yield`/`finish` (never blind `pkill -f python`). **Never delete or modify another project's `/content/<other>*` or `/content/venvs/<other>*` directories** — if free disk drops `<15%`, delete only your own finished checkpoints or confirmed unused model blobs.
+- **Shared disk**: `/root/.cache` and `/content` share one volume. Delete finished model caches only when free disk drops `<15%`:
   ```bash
   du -sh /root/.cache/huggingface /content/* 2>/dev/null
   rm -rf /root/.cache/huggingface/hub/models--<org>--<finished-model>

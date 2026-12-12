@@ -47,4 +47,4 @@ colab-top = "colab_tui:main"
 
 [tool.setuptools]
 package-dir = {"" = "scripts"}
-py-modules = ["colab_board", "colab_grab", "colab_sync", "colab_tui"]
+py-modules = ["colab_board", "colab_grab", "colab_shim", "colab_sync", "colab_tui"]

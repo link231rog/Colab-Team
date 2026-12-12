@@ -31,11 +31,11 @@ flowchart LR
 
 ## 组件
 
-- **`colab-team-dashboard`（别名 `colab-top`）**：Textual 只读终端看板（不执行开卡/停卡，不 SSH 探测队友机器）。查看余额、烧币速率、续航、`[?]` 归属、任务进度、排队名单及本人会话 `nvidia-smi` 指标与日志尾部。
-- **`colab-grab`**：零依赖后台抢卡器。启动过滤 `eligibleGpus`，默认并发蹲守 **80G+ 池**（`G4` + `A100 --high-mem`），支持 `--wake-agent codex|codex-queue|claude`、飞书/钉钉/Slack Webhook（日志脱敏路径令牌）及 `--wake-cmd`。
-- **`colab-board`**：零依赖共享看板与热卡交接 CLI（`flock` 锁保护）。管理排队（`wait`）、认领（`claim`）、进度（`progress`）、交接/留卡（`finish`/`reap`）与同步清理（`sync`）。
-- **`colab-sync`**：零依赖安全传码、两步启动、超时兜底与 JIT 缓存 CLI。`push` 用标准库 `tarfile` 剔除 macOS xattr 告警并硬拦 `>20 MiB` 大数据误入 tar；`launch` 先传脚本核验字节数再 `setsid` 验活（杜绝 `cat && nohup ... &` 0 字节空文件）；`exec` 给 `colab exec` 套进程组硬超时防断连死挂；`jit-key`/`jit-save`/`jit-load` 按 GPU SM 架构 + CUDA + 包版本自动存取 Triton/FlashInfer/TVM-FFI 缓存，跳过冷机 5–7 分钟 `nvcc` 编核。
-- **Agent Skill（`SKILL.md` + `references/`）**：规范总成本选卡、并行 10 分钟 `L4` 探路排雷、保活预装 `torch`/CUDA（Python 3.12 推理 venv、源码与数据解耦、鉴权拉权重）、`colab-sync` 后台运行、**T+5m 显存/吞吐压榨 + 10 分钟四维主动会诊巡检**（以任务完成为锚点不设单任务 CU 硬上限，自主标定阶段 ETA、热改瓶颈并从 ckpt 原地续跑），以及长会话中的**短子代理巡检隔离与单条干净命令规范**。
+- **`colab-team-dashboard`（别名 `colab-top`）**：Textual 只读终端看板（不执行开卡/停卡，不 SSH 探测队友机器）。支持多账号聚合余额、烧币速率、续航、分账号槽位与 412 状态、识别 `[?]` 归属、任务进度、排队名单及本人会话 `nvidia-smi` 指标与日志尾部。
+- **`colab-grab`**：零依赖后台抢卡器。启动过滤 `eligibleGpus`，默认并发蹲守 **80G+ 池**（`G4` + `A100 --high-mem`），多账号场景下默认并发齐抢（`--account-policy parallel|balanced|order`，多账号同时中卡自动把多余热卡转交排队者或立即停卡，遇 `412` 独立冷却不阻塞另一健康账号），支持伴生 `--dev-l4` 调试卡、`--wake-agent codex|codex-queue|claude`、飞书/钉钉/Slack Webhook（日志脱敏路径令牌）及 `--wake-cmd`。
+- **`colab-board`**：零依赖共享看板与热卡交接 CLI（`flock` 锁保护）。管理排队（`wait`）、认领（`claim`）、进度（`progress`）、中途让卡（`yield`）、交接/留卡（`finish`/`reap`）、同步清理（`sync`），并提供免 `gcloud` 多账号注册（`account add/list/set/test/remove/install-shim`）与透明 `colab` 路由垫片（`colab_shim.py`）。
+- **`colab-sync`**：零依赖安全传码、0-GPU 发车前数据体检、两步启动、离机增量同步、单次 SSH 巡检诊断、超时兜底、跨卡直传与 JIT 缓存 CLI，支持按会话自动路由所属账号（含跨账号 `sync-vm`）。`audit-data` 0-GPU 秒查数据集与模型契约（解析错误、缺列、空值/重复/同题冲突标注、单类坍塌、train↔eval 泄露、可选 tokenizer 模板/截断饿死/EOS 检查 + 3 条真实解码样本）并落盘 `data_audit.json`（可配合 `launch --audit-file` 做发车硬门禁）；`push` 剔除 macOS xattr 告警并硬拦 `>20 MiB` 大数据；`launch` 核验脚本字节数后 `setsid` 验活，通过 `stdin` 自动注入本机 HF Token（`0600`）并固定 `HF_TOKEN_PATH`，可选挂接 `watch-sync`（`<=15m` RPO 同步至 HF Buckets/Datasets/Models、GCS、S3）；`inspect` 单次 SSH 同时巡检 GPU/磁盘/RPO、SFT/RL/Eval 指标曲线、输入→输出配对样本与 `patrol_spec.json` 早停门禁；`exec` 套进程组硬超时；`jit-key`/`jit-save`/`jit-load` 存取同架构编核缓存。
+- **Agent Skill（`SKILL.md` + `references/`）**：规范总成本选卡、**0-GPU `audit-data` 数据体检门禁 + 并行 10 分钟 `L4` 全链路探路**、保活预装 `torch`/CUDA、`colab-sync` 后台运行与 `<=15m` 离机回传、**T+5m 压榨 + 前 10 步/首轮 Eval 校验 + 10 分钟六维质量巡检与早停止损**（数据/坍塌等机械故障自动止损，基线落后等科学决策分级上报），以及短子代理巡检隔离与干净命令规范。
 
 ## 安装（个人单机）
 
@@ -72,9 +72,12 @@ colab-grab alice-sft --max-min 120 --eta-min 90 \
   --on-wake-fail hold
 colab-grab alice-eval --wake-agent claude --wake-session <session_id> --wake-workdir ~/my-project
 
-# 3. 安全同步源码、两步后台启动与更新进度/交接
+# 3. 0-GPU 发车前数据体检、安全同步源码、两步后台启动、巡检与交接
+colab-sync audit-data ./data/train.jsonl --eval-dataset ./data/eval.jsonl --out ./data_audit.json
 colab-sync push -s alice-sft-g4 .                          # 零 xattr、默认排除 data/ 且限 20 MiB
-colab-sync launch -s alice-sft-g4 ./scripts/setup_run.sh   # 先校验字节数再 setsid 启动并验活
+colab-sync launch -s alice-sft-g4 ./scripts/setup_run.sh --audit-file ./data_audit.json \
+  --sync-every 15 --sync-src /content/alice-sft/runs --sync-dst hf://buckets/org/bucket/alice-sft/runs
+colab-sync inspect -s alice-sft-g4 --local-spec ./patrol_spec.json --update-board --save-report ./patrol.json
 colab-sync exec -s alice-sft-g4 --timeout 45 -f probe.py   # SSH 429 时带进程组硬超时兜底
 colab-sync jit-load -s alice-sft-g4 --remote hf://buckets/org/cache/jit --pkg sglang  # 恢复同架构 JIT 缓存
 colab-board progress alice-sft --pct 65 --eta-min 25 --stage "step 325/500"
@@ -84,6 +87,27 @@ colab-board finish alice-sft --session alice-sft-g4 --allow-team
 # rc=4 GRACE_HOLD   -> 稀缺卡保留 10m，到期跑 colab-board reap ... --offer-id <oid>
 # rc=3 SAFE_TO_STOP -> 执行 colab stop -s alice-sft-g4
 colab-board sync
+```
+
+### 多账号统一池调度（2 个及以上 Colab 账号，免装 `gcloud`）
+
+保留现有默认 `colab login`（`oauth2` 钥匙串 + `~/.config/colab-cli/sessions.json`）完全不动，用免 `gcloud` 浏览器授权一键接入第二个 PayG 账号（保存 `0600` `adc.json` + 独立 `accounts/<name>/sessions.json`，并安装 `~/.local/bin/colab` 透明路由垫片）：
+
+```bash
+# 1. 自动把现有默认账号登记为 `default`，并登录第二个账号 `backup1`
+colab-board account add backup1           # 浏览器授权一次；写 0600 adc.json 并自动装 colab 路由垫片
+colab-board account list                  # 查看权重、并发上限、凭据状态与垫片状态
+colab-board account test                  # 实测所有已启用账号的余额与存活会话
+
+# 2. 统一抢卡、跨账号直传与聚合看板
+colab-grab alice-sft --max-min 120 --eta-min 90                  # 默认多账号并发齐抢（--account-policy parallel|balanced|order）
+colab-grab alice-eval --account backup1 --eta-min 45             # 指定单个账号开卡
+colab-sync sync-vm -s alice-eval-g4 --from alice-sft-g4 --wait   # 自动匹配两端账号，跨账号 VM-to-VM 直传
+colab-top                                                        # 聚合总余额/总槽位，并标注每张卡所属 [账号]
+
+# 常用维护与无损还原
+colab-board account set backup1 --priority 2 --max-active 2 [--disable|--enable]
+colab-board account uninstall-shim        # 一键还原原始 `~/.local/bin/colab`
 ```
 
 ## 多人共享 Linux 服务器部署

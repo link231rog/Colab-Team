@@ -7,21 +7,34 @@ Prevents the highest-frequency Colab environment & transfer pitfalls:
                 binary formats by default, with a hard payload size cap (default 20 MiB).
   - `launch`  : Uploads a local script in step 1 with exact remote byte-count check
                 (eliminating 0-byte scripts from `cat && nohup ... &` precedence bugs),
-                then starts detached via `setsid` in step 2 with liveness + log check.
+                then starts detached via `setsid` in step 2 with liveness + log check
+                (optionally paired with a `--sync-every 15` off-machine checkpoint daemon).
+  - `watch-sync`: Runs a zero-GPU, low-I/O (`nice -n 19 ionice -c 3`, `flock`-guarded)
+                periodic incremental sync daemon pushing checkpoints/caches to HF Buckets,
+                GCS, S3, or rclone every N minutes, writing `last_sync.json` for RPO checks,
+                and performing a final sync when the watched job PID exits.
   - `exec`    : Wraps `colab exec` in an OS-level process-group timeout so upstream
                 init-cell WebSocket stalls cannot hang indefinitely.
   - `jit-key` / `jit-save` / `jit-load`: Persists and restores architecture-keyed
                 (`sm<CC>-cu<ver>-py<xy>-<pkg><ver>`) Triton/FlashInfer/TVM-FFI/Torch
                 JIT caches via cloud object storage to skip 5-7m cold `nvcc` stalls.
+  - `inspect` : Single-SSH patrol probe capturing GPU/disk/RPO, parsed training/RL/eval
+                metric trajectories, artifact data-quality stats (parse/empty/duplicate/
+                degenerate-repeat rates + live sample previews), and optional
+                `patrol_spec.json` early-stop threshold evaluation (`ok|warn|abort`).
 """
 
 from __future__ import annotations
 
 import argparse
+import base64
+import concurrent.futures
 import fnmatch
 import io
+import json
+import math
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import shlex
 import signal
@@ -29,7 +42,13 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
+from typing import Any
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -212,8 +231,479 @@ def _is_ssh_429(proc: subprocess.CompletedProcess[bytes] | subprocess.CompletedP
     return "429" in text or "already-active ssh session" in text
 
 
+def _resolve_sess_acct(sess: str, *, account: str = "", task_id: str = "") -> str:
+    return cb.resolve_session_account(sess, task_id=task_id, explicit_account=account)
+
+
+def _ssh_run_with_429_retry(
+    sess: str,
+    cmd_str: str,
+    *,
+    account: str = "",
+    input_bytes: bytes | None = None,
+    timeout: float = 60.0,
+    retry_delay: float = 5.0,
+) -> subprocess.CompletedProcess[bytes] | subprocess.CompletedProcess[str]:
+    """Run one `colab ssh -s <sess> -- <cmd_str>` routed to owning account with single SSH-429 retry."""
+    acct = _resolve_sess_acct(sess, account=account)
+    cmd, env = cb.colab_exec_spec("ssh", "-s", sess, "--", cmd_str, account=acct)
+    if input_bytes is not None:
+        r = subprocess.run(cmd, env=env, input=input_bytes, capture_output=True, timeout=timeout)
+        if r.returncode != 0 and _is_ssh_429(r) and retry_delay > 0:
+            time.sleep(retry_delay)
+            r = subprocess.run(cmd, env=env, input=input_bytes, capture_output=True, timeout=timeout)
+        return r
+    r = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=timeout)
+    if r.returncode != 0 and _is_ssh_429(r) and retry_delay > 0:
+        time.sleep(retry_delay)
+        r = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=timeout)
+    return r
+
+
+def _decode_output(val: bytes | str | None) -> str:
+    if isinstance(val, bytes):
+        return val.decode("utf-8", errors="ignore")
+    return str(val or "")
+
+
+def _read_local_hf_token() -> str:
+    """Read local HuggingFace token without ever echoing or passing it in CLI arguments."""
+    for env_k in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN"):
+        val = (os.environ.get(env_k) or "").strip()
+        if val:
+            return val
+    cands: list[Path] = []
+    if os.environ.get("HF_TOKEN_PATH"):
+        cands.append(Path(os.environ["HF_TOKEN_PATH"]).expanduser())
+    if os.environ.get("HF_HOME"):
+        cands.append(Path(os.environ["HF_HOME"]).expanduser() / "token")
+    cands.append(Path.home() / ".cache/huggingface/token")
+    cands.append(Path.home() / ".huggingface/token")
+    for p in cands:
+        try:
+            if p.is_file():
+                val = p.read_text(encoding="utf-8", errors="ignore").strip()
+                if val:
+                    return val
+        except OSError:
+            continue
+    return ""
+
+
+def _hf_auth_stdin_wrap(cmd_str: str, *, allow_hf_auth: bool = True) -> tuple[str, bytes | None]:
+    """Prepend zero-extra-SSH stdin HF token injection (0600) when local token exists."""
+    if not allow_hf_auth or os.environ.get("COLAB_SYNC_NO_HF_AUTH") == "1":
+        return cmd_str, None
+    tok = _read_local_hf_token()
+    if not tok:
+        return cmd_str, None
+    prefix = (
+        'if [ ! -s "$HOME/.cache/huggingface/token" ]; then '
+        'mkdir -p "$HOME/.cache/huggingface" && umask 077 && '
+        'cat > "$HOME/.cache/huggingface/token" && chmod 600 "$HOME/.cache/huggingface/token"; '
+        'else cat >/dev/null; fi && '
+    )
+    return prefix + cmd_str, (tok + "\n").encode("utf-8")
+
+
+def _ensure_remote_hf_token(
+    sess: str,
+    *,
+    account: str = "",
+    force: bool = False,
+    retry_delay: float = 5.0,
+    timeout: float = 30.0,
+) -> tuple[str, str]:
+    """Inject local HF token onto remote VM ~/.cache/huggingface/token (0600) via stdin."""
+    tok = _read_local_hf_token()
+    if not tok:
+        return "skipped_no_local", "no local HF token found (run `hf auth login` or set HF_TOKEN)"
+    if force:
+        remote_cmd = (
+            'mkdir -p "$HOME/.cache/huggingface" && umask 077 && '
+            'cat > "$HOME/.cache/huggingface/token" && chmod 600 "$HOME/.cache/huggingface/token" && '
+            'echo "COLAB_HF_AUTH INJECTED"'
+        )
+    else:
+        remote_cmd = (
+            'if [ -s "$HOME/.cache/huggingface/token" ]; then '
+            'cat >/dev/null && echo "COLAB_HF_AUTH EXISTS"; '
+            'else mkdir -p "$HOME/.cache/huggingface" && umask 077 && '
+            'cat > "$HOME/.cache/huggingface/token" && chmod 600 "$HOME/.cache/huggingface/token" && '
+            'echo "COLAB_HF_AUTH INJECTED"; fi'
+        )
+    r = _ssh_run_with_429_retry(
+        sess,
+        remote_cmd,
+        account=account,
+        input_bytes=(tok + "\n").encode("utf-8"),
+        timeout=timeout,
+        retry_delay=retry_delay,
+    )
+    out = _decode_output(r.stdout)
+    err = _decode_output(r.stderr).strip()
+    if r.returncode != 0:
+        return "error", f"rc={r.returncode}: {err or out.strip()}"
+    if "COLAB_HF_AUTH EXISTS" in out:
+        return "exists", "~/.cache/huggingface/token already present"
+    return "injected", "~/.cache/huggingface/token written (0600)"
+
+
+def cmd_auth_hf(args: argparse.Namespace) -> int:
+    sess = _check_session_owner(args.session)
+    acct = _resolve_sess_acct(sess, account=str(getattr(args, "account", "") or ""))
+    status, detail = _ensure_remote_hf_token(
+        sess,
+        account=acct,
+        force=bool(getattr(args, "force", False)),
+        retry_delay=float(getattr(args, "retry_delay", 5.0)),
+        timeout=float(getattr(args, "timeout", 30.0)),
+    )
+    if status == "skipped_no_local":
+        print(f"ERROR: {detail}", file=sys.stderr)
+        return 2
+    if status == "error":
+        print(f"ERROR: auth-hf failed on {sess}: {detail}", file=sys.stderr)
+        return 1
+    print(f"HF_AUTH session={sess} status={status} detail={detail}")
+    return 0
+
+
+def _load_session_meta(sess: str, *, sessions_file: Path | None = None, account: str = "") -> dict[str, str]:
+    """Return {url, token, token_expires_at, endpoint} from owning account sessions.json for `sess`."""
+    acct = _resolve_sess_acct(sess, account=account)
+    sf = sessions_file or cb.sessions_path(account=acct)
+    if not sf.exists():
+        return {}
+    try:
+        meta_all = json.loads(sf.read_text(encoding="utf-8"))
+        meta = meta_all.get(sess) if isinstance(meta_all, dict) else None
+    except Exception:
+        return {}
+    if not isinstance(meta, dict):
+        return {}
+    return {
+        "url": str(meta.get("url") or "").strip().rstrip("/"),
+        "token": str(meta.get("token") or "").strip(),
+        "token_expires_at": str(meta.get("token_expires_at") or "").strip(),
+        "endpoint": str(meta.get("endpoint") or "").strip(),
+    }
+
+
+def _rest_proxy_get(
+    proxy_url: str,
+    proxy_token: str,
+    rel_path: str,
+    *,
+    timeout_sec: float = 10.0,
+) -> tuple[int, str]:
+    """GET a relative path from a Colab runtime proxy using token auth."""
+    headers = {
+        "X-Colab-Runtime-Proxy-Token": proxy_token,
+        "X-Colab-Client-Agent": "colab-cli",
+    }
+    req = urllib.request.Request(f"{proxy_url.rstrip('/')}/{rel_path.lstrip('/')}", headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+            raw = resp.read().decode("utf-8", errors="replace").lstrip()
+            if raw.startswith(")]}'"):
+                nl = raw.find("\n")
+                raw = raw[nl + 1 :] if nl >= 0 else raw[4:]
+            return int(getattr(resp, "status", 200)), raw
+    except urllib.error.HTTPError as exc:
+        return int(exc.code), ""
+
+
+def _probe_free_disk_gb_rest(
+    sess: str, *, sessions_file: Path | None = None, account: str = "", timeout_sec: float = 8.0
+) -> tuple[float | None, str]:
+    """Zero-SSH free disk check via Colab runtime proxy `/api/colab/resources`."""
+    meta = _load_session_meta(sess, sessions_file=sessions_file, account=account)
+    proxy_url, proxy_token = meta.get("url", ""), meta.get("token", "")
+    if not proxy_url or not proxy_token:
+        return None, ""
+    try:
+        status, raw = _rest_proxy_get(proxy_url, proxy_token, "api/colab/resources", timeout_sec=timeout_sec)
+        if status != 200 or not raw:
+            return None, ""
+        data = json.loads(raw)
+        disks = data.get("disks") if isinstance(data, dict) else None
+        if not isinstance(disks, list):
+            return None, ""
+        chosen_tot = 0.0
+        chosen_used = 0.0
+        for d in disks:
+            if not isinstance(d, dict):
+                continue
+            fs = d.get("filesystem") if isinstance(d.get("filesystem"), dict) else {}
+            tot = float(fs.get("totalBytes") or d.get("totalBytes") or 0.0)
+            used = float(fs.get("usedBytes") or d.get("usedBytes") or 0.0)
+            if tot <= 0:
+                continue
+            if fs.get("label") == "kernel":
+                chosen_tot, chosen_used = tot, used
+                break
+            if tot > chosen_tot:
+                chosen_tot, chosen_used = tot, used
+        if chosen_tot > 0:
+            return max(0.0, (chosen_tot - chosen_used) / (1024**3)), "rest"
+    except Exception:
+        pass
+    return None, ""
+
+
+def _probe_free_disk_gb_ssh(sess: str, *, account: str = "", retry_delay: float = 5.0) -> tuple[float | None, str]:
+    """Fallback free disk check on /content via a short `df -B1` SSH call."""
+    try:
+        r = _ssh_run_with_429_retry(
+            sess,
+            "df -B1 /content 2>/dev/null | tail -n 1",
+            account=account,
+            timeout=20.0,
+            retry_delay=max(0.0, retry_delay),
+        )
+        if r.returncode != 0:
+            return None, ""
+        parts = str(r.stdout).strip().split()
+        if len(parts) >= 4 and parts[3].isdigit():
+            return int(parts[3]) / (1024**3), "ssh"
+    except Exception:
+        pass
+    return None, ""
+
+
+def _check_prestage_permission(sess: str, task_id: str, owner: str) -> None:
+    """Enforce 1-to-1 prestage lock and same-owner-by-default security boundary."""
+    ep = cb.lookup_local_endpoint(sess)
+    vkey = cb.vm_pin_key(ep, sess)
+    has_own_reservation = False
+    with cb.locked_board(write=False) as st:
+        pmap = st.get("prestage_for", {})
+        if isinstance(pmap, dict):
+            for vk, rec in pmap.items():
+                if not isinstance(rec, dict):
+                    continue
+                matches_vm = (
+                    (vkey and vk == vkey)
+                    or rec.get("target_session") == sess
+                    or rec.get("local_session") == sess
+                    or (ep and rec.get("endpoint") == ep)
+                )
+                if not matches_vm:
+                    continue
+                holder = str(rec.get("task") or "")
+                if holder == task_id:
+                    has_own_reservation = True
+                elif holder:
+                    raise SystemExit(
+                        f"ERROR: VM '{sess}' is already reserved for pre-staging by '{holder}'; "
+                        f"aborting to prevent concurrent disk exhaustion"
+                    )
+
+    sess_owner = cb.parse_owner(sess) if "-" in sess else owner
+    if sess_owner != owner and not has_own_reservation:
+        raise SystemExit(
+            f"ERROR: cross-owner prestage on '{sess}' (owner '{sess_owner}') requires an active "
+            f"`colab-board reserve {task_id} --session {sess} --allow-prestage` reservation"
+        )
+
+
+def cmd_prestage(args: argparse.Namespace) -> int:
+    """Safely pre-stage code, venv, and weights onto a reserved active VM (zero-GPU, low I/O, disk-guarded)."""
+    sess = args.session.strip()
+    if not sess or sess.startswith("-"):
+        raise SystemExit(f"ERROR: invalid session name: {args.session!r}")
+    task_id, me = cb.resolve_task_and_owner(args.task)
+    acct = _resolve_sess_acct(sess, account=str(getattr(args, "account", "") or ""), task_id=task_id)
+    _check_prestage_permission(sess, task_id, me)
+
+    if not args.local_dir and not args.script and not args.dry_run:
+        print("ERROR: pass --local-dir and/or --script (or --dry-run) to prestage", file=sys.stderr)
+        return 2
+
+    min_free_gb = max(0.0, float(args.min_free_gb))
+    free_gb, free_src = _probe_free_disk_gb_rest(sess, account=acct)
+    if free_gb is None and min_free_gb > 0:
+        free_gb, free_src = _probe_free_disk_gb_ssh(sess, account=acct, retry_delay=args.retry_delay)
+    if min_free_gb > 0:
+        if free_gb is None:
+            print(
+                f"ERROR: unable to verify free disk on '{sess}'; refusing prestage to protect running job "
+                f"(pass --min-free-gb 0 to override)",
+                file=sys.stderr,
+            )
+            return 2
+        if free_gb < min_free_gb:
+            print(
+                f"ERROR: target VM '{sess}' has only {free_gb:.1f} GiB free (< --min-free-gb {min_free_gb:g} GiB); "
+                f"aborting prestage to protect running job",
+                file=sys.stderr,
+            )
+            return 2
+
+    remote_dir = (args.remote_dir or f"/content/{task_id}").rstrip("/")
+    tmp_dir = f"{remote_dir}/tmp"
+    hf_cache = (args.hf_cache or "/content/hf_cache").rstrip("/")
+    jit_cache = "/content/jit_cache"
+    free_s = f"{free_gb:.1f}GiB({free_src})" if free_gb is not None else "skipped"
+
+    if args.dry_run:
+        print(
+            f"DRY_RUN_PRESTAGE task={task_id} on={sess} free_disk={free_s} "
+            f"dest={remote_dir} hf_cache={hf_cache} max_workers={args.max_workers}"
+        )
+        return 0
+
+    # Optional step A: stream clean source code into isolated /content/<waiter-task>
+    if args.local_dir:
+        src = Path(args.local_dir).expanduser().resolve()
+        if not src.is_dir():
+            print(f"ERROR: local directory not found: {src}", file=sys.stderr)
+            return 2
+        files, excluded_cnt = collect_source_files(src, extra_excludes=args.exclude, includes=args.include)
+        if not files:
+            print(f"ERROR: no files matched under {src} (excluded={excluded_cnt})", file=sys.stderr)
+            return 2
+        raw_bytes = sum(sz for _, _, sz in files)
+        max_bytes = int(args.max_mb * 1024 * 1024)
+        if not args.allow_large and raw_bytes > max_bytes:
+            print(
+                f"ERROR: prestage source payload {raw_bytes / (1024 * 1024):.2f} MiB exceeds --max-mb {args.max_mb:g} MiB",
+                file=sys.stderr,
+            )
+            return 2
+        archive = build_clean_tar_gz(files)
+        push_cmd_str = (
+            f"mkdir -p {shlex.quote(remote_dir)} {shlex.quote(tmp_dir)} "
+            f"{shlex.quote(hf_cache)} {shlex.quote(jit_cache)} && "
+            f"tar --warning=no-unknown-keyword -xzf - -C {shlex.quote(remote_dir)}"
+        )
+        r_push = _ssh_run_with_429_retry(
+            sess,
+            push_cmd_str,
+            account=acct,
+            input_bytes=archive,
+            timeout=args.timeout,
+            retry_delay=args.retry_delay,
+        )
+        if r_push.returncode != 0:
+            err = r_push.stderr.decode("utf-8", errors="ignore").strip()
+            print(f"ERROR: prestage code sync failed (rc={r_push.returncode}): {err}", file=sys.stderr)
+            return r_push.returncode or 1
+        print(
+            f"PRESTAGE_SYNCED {len(files)} files ({raw_bytes / (1024 * 1024):.2f} MiB) -> {sess}:{remote_dir}",
+            file=sys.stderr,
+        )
+
+    if not args.script:
+        print(f"PRESTAGED task={task_id} on={sess} free_disk={free_s} dest={remote_dir} (code-only)")
+        return 0
+
+    local_script = Path(args.script).expanduser().resolve()
+    if not local_script.is_file():
+        print(f"ERROR: script not found: {local_script}", file=sys.stderr)
+        return 2
+    script_bytes = local_script.read_bytes()
+    if not script_bytes.strip():
+        print(f"ERROR: refusing to launch empty script: {local_script}", file=sys.stderr)
+        return 2
+
+    remote_script = f"{remote_dir}/{local_script.name}"
+    log_path = args.log or f"{remote_dir}/prestage.log"
+    pid_file = args.pid_file or f"{remote_dir}/prestage.pid"
+
+    # Step 1: Upload prestage script with exact byte-count check
+    up_cmd_str = (
+        f"mkdir -p {shlex.quote(remote_dir)} {shlex.quote(tmp_dir)} "
+        f"{shlex.quote(hf_cache)} {shlex.quote(jit_cache)} && "
+        f"cat > {shlex.quote(remote_script)} && "
+        f"chmod +x {shlex.quote(remote_script)} && "
+        f"wc -c < {shlex.quote(remote_script)}"
+    )
+    r_up = _ssh_run_with_429_retry(
+        sess, up_cmd_str, account=acct, input_bytes=script_bytes, timeout=60, retry_delay=args.retry_delay
+    )
+    if r_up.returncode != 0:
+        err = r_up.stderr.decode("utf-8", errors="ignore").strip()
+        print(f"ERROR: prestage script upload failed (rc={r_up.returncode}): {err}", file=sys.stderr)
+        return r_up.returncode or 1
+    out_lines = [ln.strip() for ln in r_up.stdout.decode("utf-8", errors="ignore").splitlines() if ln.strip()]
+    remote_bytes = int(out_lines[-1]) if out_lines and out_lines[-1].isdigit() else -1
+    if remote_bytes != len(script_bytes):
+        print(
+            f"ERROR: uploaded prestage script byte mismatch (expected {len(script_bytes)}, remote {remote_bytes})",
+            file=sys.stderr,
+        )
+        return 1
+
+    # Step 2: Launch detached with strict zero-GPU & lowest CPU/IO priority isolation
+    runner = args.runner or ("python3 -u" if local_script.suffix == ".py" else "bash")
+    script_args = list(args.script_args or [])
+    if script_args and script_args[0] == "--":
+        script_args = script_args[1:]
+    quoted_args = " ".join(shlex.quote(a) for a in script_args)
+    workers = max(1, int(args.max_workers))
+    env_prefix = (
+        f"env CUDA_VISIBLE_DEVICES= PYTHONUNBUFFERED=1 "
+        f"HF_HOME={shlex.quote(hf_cache)} "
+        f'HF_TOKEN_PATH="${{HF_TOKEN_PATH:-$HOME/.cache/huggingface/token}}" '
+        f"TMPDIR={shlex.quote(tmp_dir)} "
+        f"HF_HUB_MAX_WORKERS={workers} "
+        f"UV_CONCURRENT_DOWNLOADS={workers} "
+        f"OMP_NUM_THREADS={workers}"
+    )
+    run_line = f"{env_prefix} nice -n 19 {runner} {shlex.quote(remote_script)}"
+    if quoted_args:
+        run_line += f" {quoted_args}"
+
+    launch_cmd_str = (
+        f"cd {shlex.quote(remote_dir)} && "
+        f"IONICE=$(command -v ionice >/dev/null 2>&1 && echo 'ionice -c 3' || true) && "
+        f"setsid $IONICE {run_line} > {shlex.quote(log_path)} 2>&1 </dev/null & "
+        f"pid=$!; echo \"$pid\" > {shlex.quote(pid_file)}; "
+        f"sleep {args.verify_sec:g}; "
+        f"if kill -0 \"$pid\" 2>/dev/null; then echo \"COLAB_SYNC_STATE ALIVE $pid\"; "
+        f"else echo \"COLAB_SYNC_STATE EXITED $pid\"; fi; "
+        f"head -n 15 {shlex.quote(log_path)} 2>/dev/null || true"
+    )
+    launch_cmd_str, hf_stdin = _hf_auth_stdin_wrap(
+        launch_cmd_str, allow_hf_auth=not bool(getattr(args, "no_hf_auth", False))
+    )
+    r_ln = _ssh_run_with_429_retry(
+        sess,
+        launch_cmd_str,
+        account=acct,
+        input_bytes=hf_stdin,
+        timeout=max(30, int(args.verify_sec) + 30),
+        retry_delay=args.retry_delay,
+    )
+    if r_ln.returncode != 0:
+        print(f"ERROR: prestage detached launch failed (rc={r_ln.returncode}): {_decode_output(r_ln.stderr).strip()}", file=sys.stderr)
+        return r_ln.returncode or 1
+
+    state = "UNKNOWN"
+    pid = "?"
+    preview: list[str] = []
+    for ln in _decode_output(r_ln.stdout).splitlines():
+        if ln.startswith("COLAB_SYNC_STATE "):
+            parts = ln.split()
+            if len(parts) >= 3:
+                state, pid = parts[1], parts[2]
+        else:
+            preview.append(ln)
+
+    print(
+        f"PRESTAGED task={task_id} on={sess} free_disk={free_s} pid={pid} state={state} "
+        f"bytes={remote_bytes} log={log_path}"
+    )
+    if preview:
+        print("\n".join(preview[:15]))
+    return 0
+
+
 def cmd_push(args: argparse.Namespace) -> int:
     sess = _check_session_owner(args.session)
+    acct = _resolve_sess_acct(sess, account=str(getattr(args, "account", "") or ""))
     src = Path(args.local_dir).expanduser().resolve()
     if not src.is_dir():
         print(f"ERROR: local directory not found: {src}", file=sys.stderr)
@@ -253,8 +743,8 @@ def cmd_push(args: argparse.Namespace) -> int:
         return 0
 
     remote_cmd = f"mkdir -p {shlex.quote(dest)} && tar --warning=no-unknown-keyword -xzf - -C {shlex.quote(dest)}"
-    cmd = cb.colab_cmd("ssh", "-s", sess, "--", remote_cmd)
-    r = subprocess.run(cmd, input=archive, capture_output=True, timeout=args.timeout)
+    cmd, env = cb.colab_exec_spec("ssh", "-s", sess, "--", remote_cmd, account=acct)
+    r = subprocess.run(cmd, env=env, input=archive, capture_output=True, timeout=args.timeout)
     if r.returncode != 0:
         err = r.stderr.decode("utf-8", errors="ignore").strip()
         out = r.stdout.decode("utf-8", errors="ignore").strip()
@@ -268,12 +758,479 @@ def cmd_push(args: argparse.Namespace) -> int:
     return 0
 
 
+DEFAULT_WATCH_SYNC_EXCLUDES = (
+    "*.tmp",
+    "*.part",
+    "*.partial",
+    "*.lock",
+    "*.sqlite-wal",
+    "*.sqlite-shm",
+    "*.sqlite-journal",
+    "*.db-wal",
+    "*.db-shm",
+    "*.pyc",
+    "**/__pycache__/*",
+    "tmp/*",
+    "**/tmp/*",
+    "*.pid",
+    ".colab_*",
+)
+
+
+def _parse_hf_repo_uri(uri: str) -> tuple[str, str, str] | None:
+    """Parse `hf://datasets/<ns>/<repo>(/<path>)` or `hf://models/<ns>/<repo>(/<path>)`."""
+    clean = uri.strip().rstrip("/")
+    for prefix, repo_type in (("hf://datasets/", "dataset"), ("hf://models/", "model")):
+        if clean.startswith(prefix):
+            parts = [p for p in clean[len(prefix) :].split("/") if p]
+            if len(parts) < 2:
+                return None
+            repo_id = f"{parts[0]}/{parts[1]}"
+            subpath = "/".join(parts[2:]) or "."
+            return repo_type, repo_id, subpath
+    return None
+
+
+def _build_watch_sync_script(
+    *,
+    src: str,
+    dst: str,
+    every_sec: int,
+    status_file: str,
+    lock_file: str,
+    watch_pid_file: str = "",
+    excludes: list[str] | None = None,
+    once: bool = False,
+) -> str:
+    """Generate a self-contained, flock-guarded, zero-GPU incremental sync daemon script."""
+    all_excludes = list(DEFAULT_WATCH_SYNC_EXCLUDES) + [e.strip() for e in (excludes or []) if e.strip()]
+    q_src = shlex.quote(src)
+    q_dst = shlex.quote(dst)
+    q_status = shlex.quote(status_file)
+    q_lock = shlex.quote(lock_file)
+    q_wpid = shlex.quote(watch_pid_file)
+
+    if dst.startswith("hf://buckets/"):
+        ex_flags = " ".join(f"--exclude {shlex.quote(p)}" for p in all_excludes)
+        sync_body = (
+            "  if ! command -v hf >/dev/null 2>&1; then\n"
+            "    uv pip install --system -q huggingface_hub >/dev/null 2>&1 || true\n"
+            "  fi\n"
+            "  if hf buckets sync --help >/dev/null 2>&1; then\n"
+            f"    hf buckets sync \"$SRC\" \"$DST\" --no-delete {ex_flags}\n"
+            "  else\n"
+            f"    hf sync \"$SRC\" \"$DST\" {ex_flags}\n"
+            "  fi"
+        )
+    elif (hf_repo := _parse_hf_repo_uri(dst)) is not None:
+        repo_type, repo_id, subpath = hf_repo
+        q_repo = shlex.quote(repo_id)
+        q_sub = shlex.quote(subpath)
+        ex_flags = " ".join(f"--exclude {shlex.quote(p)}" for p in all_excludes)
+        sync_body = (
+            "  if ! command -v hf >/dev/null 2>&1; then\n"
+            "    uv pip install --system -q huggingface_hub >/dev/null 2>&1 || true\n"
+            "  fi\n"
+            "  if [ -d \"$SRC\" ]; then\n"
+            f"    hf upload {q_repo} \"$SRC\" {q_sub} --repo-type {repo_type} --private {ex_flags}\n"
+            "  else\n"
+            f"    _repo_path={q_sub}\n"
+            "    [ \"$_repo_path\" = \".\" ] && _repo_path=\"$(basename \"$SRC\")\"\n"
+            f"    hf upload {q_repo} \"$SRC\" \"$_repo_path\" --repo-type {repo_type} --private\n"
+            "  fi"
+        )
+    elif dst.startswith("gs://"):
+        # gcloud storage rsync uses a single Python regex for --exclude
+        ex_regex = "|".join(re.escape(p).replace(r"\*\*", ".*").replace(r"\*", "[^/]*") for p in all_excludes)
+        sync_body = f"  gcloud storage rsync -r --exclude={shlex.quote(f'({ex_regex})$')} \"$SRC\" \"$DST\""
+    elif dst.startswith("s3://"):
+        rc_ex = " ".join(f"--exclude {shlex.quote(p)}" for p in all_excludes)
+        aws_ex = " ".join(f"--exclude {shlex.quote(p)}" for p in all_excludes)
+        sync_body = (
+            f"  if command -v rclone >/dev/null 2>&1; then\n"
+            f"    rclone copy \"$SRC\" \"$DST\" {rc_ex}\n"
+            f"  else\n"
+            f"    aws s3 sync \"$SRC\" \"$DST\" {aws_ex}\n"
+            f"  fi"
+        )
+    else:
+        rc_ex = " ".join(f"--exclude {shlex.quote(p)}" for p in all_excludes)
+        sync_body = f"  rclone copy \"$SRC\" \"$DST\" {rc_ex}"
+
+    return f"""#!/usr/bin/env bash
+set -u
+export CUDA_VISIBLE_DEVICES=""
+export PYTHONUNBUFFERED=1
+
+SRC={q_src}
+DST={q_dst}
+INTERVAL_SEC={max(1, int(every_sec))}
+STATUS_FILE={q_status}
+LOCK_FILE={q_lock}
+WATCH_PID_FILE={q_wpid}
+ONCE={1 if once else 0}
+
+mkdir -p "$(dirname "$STATUS_FILE")" "$(dirname "$LOCK_FILE")"
+exec 9>"$LOCK_FILE"
+acquire_lock() {{
+  if command -v flock >/dev/null 2>&1; then
+    flock -n 9
+  else
+    python3 -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)' 2>/dev/null
+  fi
+}}
+if ! acquire_lock; then
+  echo "[$(date -u '+%Y-%m-%dT%H:%M:%SZ')] WATCH_SYNC_ALREADY_RUNNING lock=$LOCK_FILE"
+  exit 0
+fi
+
+LAST_OK_UTC=""
+LAST_OK_EPOCH=0
+CYCLE=0
+
+write_status() {{
+  local ok="$1" rc="$2" elapsed="$3" is_final="$4" rlog="${{5:-}}"
+  local now_utc now_ep
+  now_utc=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
+  now_ep=$(date -u '+%s')
+  if [ "$ok" = "true" ]; then
+    LAST_OK_UTC="$now_utc"
+    LAST_OK_EPOCH="$now_ep"
+  fi
+  local tmp="${{STATUS_FILE}}.tmp.$$"
+  python3 - "$tmp" "$STATUS_FILE" "$ok" "$rc" "$CYCLE" "$elapsed" "$now_utc" "$LAST_OK_UTC" "$LAST_OK_EPOCH" "$SRC" "$DST" "$WATCH_PID_FILE" "$is_final" "$rlog" <<'PYEOF'
+import json, os, re, sys
+tmp, dst_f, ok, rc, cyc, el, now_u, ok_u, ok_ep, src, dst, wpid, fin, rlog = sys.argv[1:15]
+ok_ep_i = int(ok_ep)
+if ok != "true" and ok_ep_i == 0 and os.path.isfile(dst_f):
+    try:
+        with open(dst_f, "r", encoding="utf-8") as prev_fh:
+            prev = json.load(prev_fh)
+        if isinstance(prev, dict) and int(prev.get("last_ok_epoch") or 0) > 0:
+            ok_u = str(prev.get("last_ok_utc") or "")
+            ok_ep_i = int(prev.get("last_ok_epoch") or 0)
+    except Exception:
+        pass
+detail = ""
+if rlog and os.path.isfile(rlog):
+    try:
+        with open(rlog, "rb") as lfh:
+            raw_txt = lfh.read()[-16384:].decode("utf-8", errors="ignore")
+        lines = [ln.strip() for ln in raw_txt.replace("\\r", "\\n").splitlines() if ln.strip()]
+        if ok == "true":
+            useful = [ln for ln in lines if not re.match(r"^\\[?\\s*\\d+%\\s*\\|?", ln)]
+            size_ln = next((ln for ln in reversed(useful) if re.search(r"(\\d+\\s*(files|file|B|KB|MB|GB|KiB|MiB|GiB)|uploaded|copied)", ln, re.I)), "")
+            comp_ln = next((ln for ln in reversed(useful) if "sync completed" in ln.lower()), "")
+            detail = size_ln or comp_ln or (useful[-1] if useful else (lines[-1] if lines else ""))
+        else:
+            err_ln = next((ln for ln in reversed(lines) if re.search(r"(error|fail|401|403|denied|traceback|exception|not found)", ln, re.I)), "")
+            detail = err_ln or (lines[-1] if lines else "")
+    except Exception:
+        pass
+detail = re.sub(r"\\s+", " ", detail).strip()[:140]
+rec = {{
+    "ok": ok == "true",
+    "rc": int(rc),
+    "cycle": int(cyc),
+    "elapsed_sec": int(el),
+    "last_attempt_utc": now_u,
+    "last_ok_utc": ok_u,
+    "last_ok_epoch": ok_ep_i,
+    "src": src,
+    "dst": dst,
+    "detail": detail,
+    "watch_pid_file": wpid,
+    "final": fin == "true",
+}}
+with open(tmp, "w", encoding="utf-8") as fh:
+    json.dump(rec, fh, indent=2)
+    fh.write("\\n")
+    fh.flush()
+    os.fsync(fh.fileno())
+os.replace(tmp, dst_f)
+PYEOF
+}}
+
+run_one_sync() {{
+  local is_final="$1"
+  CYCLE=$((CYCLE + 1))
+  local t0 t1 rc
+  local run_log="${{STATUS_FILE}}.run.$$"
+  t0=$(date -u '+%s')
+  if [ ! -e "$SRC" ]; then
+    echo "[$(date -u '+%Y-%m-%dT%H:%M:%SZ')] WAIT_SRC cycle=$CYCLE missing=$SRC"
+    write_status "false" "0" "0" "$is_final" ""
+    return 0
+  fi
+  echo "[$(date -u '+%Y-%m-%dT%H:%M:%SZ')] SYNC_START cycle=$CYCLE final=$is_final src=$SRC dst=$DST"
+  (
+{sync_body}
+  ) 2>&1 | tee "$run_log"
+  rc=${{PIPESTATUS[0]}}
+  t1=$(date -u '+%s')
+  local elapsed=$((t1 - t0))
+  if [ "$rc" -eq 0 ]; then
+    echo "[$(date -u '+%Y-%m-%dT%H:%M:%SZ')] SYNC_OK cycle=$CYCLE final=$is_final elapsed=${{elapsed}}s"
+    write_status "true" "0" "$elapsed" "$is_final" "$run_log"
+  else
+    echo "[$(date -u '+%Y-%m-%dT%H:%M:%SZ')] SYNC_ERR cycle=$CYCLE final=$is_final rc=$rc elapsed=${{elapsed}}s"
+    write_status "false" "$rc" "$elapsed" "$is_final" "$run_log"
+  fi
+  rm -f "$run_log"
+  return "$rc"
+}}
+
+STOP_REQ=0
+trap 'STOP_REQ=1' TERM INT
+
+watched_pid_alive() {{
+  if [ -z "$WATCH_PID_FILE" ]; then
+    return 0
+  fi
+  if [ ! -s "$WATCH_PID_FILE" ]; then
+    return 1
+  fi
+  local wpid
+  wpid=$(tr -dc '0-9' < "$WATCH_PID_FILE")
+  [ -n "$wpid" ] && kill -0 "$wpid" 2>/dev/null
+}}
+
+if [ "$ONCE" -eq 1 ]; then
+  run_one_sync "true"
+  exit $?
+fi
+
+while [ "$STOP_REQ" -eq 0 ]; do
+  run_one_sync "false" || true
+  if [ -n "$WATCH_PID_FILE" ] && ! watched_pid_alive; then
+    echo "[$(date -u '+%Y-%m-%dT%H:%M:%SZ')] WATCHED_PID_EXITED running final sync"
+    run_one_sync "true" || true
+    exit 0
+  fi
+  slept=0
+  while [ "$slept" -lt "$INTERVAL_SEC" ] && [ "$STOP_REQ" -eq 0 ]; do
+    chunk=15
+    rem=$((INTERVAL_SEC - slept))
+    [ "$rem" -lt "$chunk" ] && chunk="$rem"
+    sleep "$chunk"
+    slept=$((slept + chunk))
+    if [ -n "$WATCH_PID_FILE" ] && ! watched_pid_alive; then
+      echo "[$(date -u '+%Y-%m-%dT%H:%M:%SZ')] WATCHED_PID_EXITED running final sync"
+      run_one_sync "true" || true
+      exit 0
+    fi
+  done
+done
+
+echo "[$(date -u '+%Y-%m-%dT%H:%M:%SZ')] SIGNAL_STOP running final sync"
+run_one_sync "true" || true
+exit 0
+"""
+
+
+def _start_watch_sync(
+    *,
+    sess: str,
+    src: str,
+    dst: str,
+    every_min: float,
+    remote_dir: str,
+    name: str = "watch_sync",
+    watch_pid_file: str = "",
+    excludes: list[str] | None = None,
+    log_path: str = "",
+    pid_file: str = "",
+    status_file: str = "",
+    once: bool = False,
+    verify_sec: float = 1.5,
+    retry_delay: float = 5.0,
+    account: str = "",
+    allow_hf_auth: bool = True,
+) -> tuple[int, str]:
+    """Upload and detach a periodic off-machine incremental sync daemon on `sess`."""
+    acct = _resolve_sess_acct(sess, account=account)
+    clean_dst = _validate_remote_uri(dst)
+    clean_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", name.strip()) or "watch_sync"
+    rdir = remote_dir.rstrip("/")
+    remote_script = f"{rdir}/.colab_{clean_name}.sh"
+    lock_file = f"{rdir}/.colab_{clean_name}.lock"
+    lpath = log_path or f"{rdir}/{clean_name}.log"
+    pfile = pid_file or f"{rdir}/{clean_name}.pid"
+    sfile = status_file or f"{rdir}/last_sync.json"
+    every_sec = max(5, int(round(max(0.1, float(every_min)) * 60.0)))
+
+    script_text = _build_watch_sync_script(
+        src=src,
+        dst=clean_dst,
+        every_sec=every_sec,
+        status_file=sfile,
+        lock_file=lock_file,
+        watch_pid_file=watch_pid_file,
+        excludes=excludes,
+        once=once,
+    )
+    script_bytes = script_text.encode("utf-8")
+
+    # Step 1: Upload daemon script + verify exact byte count (with SSH 429 retry)
+    up_cmd_str = (
+        f"mkdir -p {shlex.quote(rdir)} && "
+        f"cat > {shlex.quote(remote_script)} && "
+        f"chmod +x {shlex.quote(remote_script)} && "
+        f"wc -c < {shlex.quote(remote_script)}"
+    )
+    r_up = _ssh_run_with_429_retry(
+        sess, up_cmd_str, account=acct, input_bytes=script_bytes, timeout=60, retry_delay=retry_delay
+    )
+    if r_up.returncode != 0:
+        err = r_up.stderr.decode("utf-8", errors="ignore").strip()
+        return r_up.returncode or 1, f"ERROR: watch-sync step-1 upload failed (rc={r_up.returncode}): {err}"
+    out_lines = [ln.strip() for ln in r_up.stdout.decode("utf-8", errors="ignore").splitlines() if ln.strip()]
+    remote_bytes = int(out_lines[-1]) if out_lines and out_lines[-1].isdigit() else -1
+    if remote_bytes != len(script_bytes):
+        return 1, f"ERROR: watch-sync script byte mismatch (expected {len(script_bytes)}, remote {remote_bytes})"
+
+    # Step 2: Launch detached under zero-GPU + lowest CPU/IO priority
+    launch_cmd_str = (
+        f"cd {shlex.quote(rdir)} && "
+        f"IONICE=$(command -v ionice >/dev/null 2>&1 && echo 'ionice -c 3' || true) && "
+        f'setsid $IONICE env CUDA_VISIBLE_DEVICES= PYTHONUNBUFFERED=1 '
+        f'HF_TOKEN_PATH="${{HF_TOKEN_PATH:-$HOME/.cache/huggingface/token}}" '
+        f"nice -n 19 bash {shlex.quote(remote_script)} "
+        f"> {shlex.quote(lpath)} 2>&1 </dev/null & "
+        f"pid=$!; echo \"$pid\" > {shlex.quote(pfile)}; "
+        f"sleep {verify_sec:g}; "
+        f"if kill -0 \"$pid\" 2>/dev/null; then echo \"COLAB_SYNC_STATE ALIVE $pid\"; "
+        f"else echo \"COLAB_SYNC_STATE EXITED $pid\"; fi; "
+        f"head -n 10 {shlex.quote(lpath)} 2>/dev/null || true"
+    )
+    launch_cmd_str, hf_stdin = _hf_auth_stdin_wrap(launch_cmd_str, allow_hf_auth=allow_hf_auth)
+    r_ln = _ssh_run_with_429_retry(
+        sess,
+        launch_cmd_str,
+        account=acct,
+        input_bytes=hf_stdin,
+        timeout=max(30, int(verify_sec) + 30),
+        retry_delay=retry_delay,
+    )
+    if r_ln.returncode != 0:
+        return r_ln.returncode or 1, f"ERROR: watch-sync step-2 launch failed (rc={r_ln.returncode}): {_decode_output(r_ln.stderr).strip()}"
+
+    state, pid = "UNKNOWN", "?"
+    preview: list[str] = []
+    for ln in _decode_output(r_ln.stdout).splitlines():
+        if ln.startswith("COLAB_SYNC_STATE "):
+            parts = ln.split()
+            if len(parts) >= 3:
+                state, pid = parts[1], parts[2]
+        else:
+            preview.append(ln)
+    summary = (
+        f"WATCH_SYNC pid={pid} state={state} every={every_min:g}m src={src} dst={clean_dst} "
+        f"status={sfile} log={lpath}"
+    )
+    if preview:
+        summary += "\n" + "\n".join(preview[:10])
+    try:
+        saw_ok = any("SYNC_OK " in ln for ln in preview)
+        now_t = cb.now_ts()
+        task_id = _resolve_task_for_session(sess)
+        sync_patch = {
+            "status": "ok" if saw_ok else "armed",
+            "src": src,
+            "dst": clean_dst,
+            "status_path": sfile,
+            "every_min": float(every_min),
+            "armed_at": now_t,
+            "final": bool(once),
+        }
+        if saw_ok:
+            sync_patch["last_ok_at"] = now_t
+            sync_patch["last_ok_utc"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now_t))
+        cb.upsert_sync_entry(
+            session=sess,
+            task_id=task_id,
+            endpoint=cb.lookup_local_endpoint(sess, account=acct),
+            account=acct,
+            alive=True,
+            sync_patch=sync_patch,
+        )
+    except Exception:
+        pass
+    return 0, summary
+
+
+def cmd_watch_sync(args: argparse.Namespace) -> int:
+    sess = _check_session_owner(args.session)
+    acct = _resolve_sess_acct(sess, account=str(getattr(args, "account", "") or ""))
+    remote_dir = args.remote_dir or f"/content/{sess}"
+    rc, msg = _start_watch_sync(
+        sess=sess,
+        src=args.src,
+        dst=args.dst,
+        every_min=args.every_min,
+        remote_dir=remote_dir,
+        name=args.name,
+        watch_pid_file=args.watch_pid_file or "",
+        excludes=args.exclude,
+        log_path=args.log or "",
+        pid_file=args.pid_file or "",
+        status_file=args.status_file or "",
+        once=args.once,
+        verify_sec=args.verify_sec,
+        retry_delay=args.retry_delay,
+        account=acct,
+        allow_hf_auth=not bool(getattr(args, "no_hf_auth", False)),
+    )
+    if rc != 0:
+        print(msg, file=sys.stderr)
+        return rc
+    print(msg)
+    return 0
+
+
 def cmd_launch(args: argparse.Namespace) -> int:
     sess = _check_session_owner(args.session)
+    acct = _resolve_sess_acct(sess, account=str(getattr(args, "account", "") or ""))
+    sync_dst = (getattr(args, "sync_dst", None) or "").strip()
+    sync_every = getattr(args, "sync_every", None)
+    if sync_every is not None and not sync_dst:
+        print("ERROR: --sync-every requires --sync-dst <hf://buckets/...|gs://...|s3://...|rclone:path>", file=sys.stderr)
+        return 2
+    if sync_dst:
+        _validate_remote_uri(sync_dst)
+        if sync_every is None:
+            sync_every = 15.0
     local_script = Path(args.script).expanduser().resolve()
     if not local_script.is_file():
         print(f"ERROR: script not found: {local_script}", file=sys.stderr)
         return 2
+    audit_file = (getattr(args, "audit_file", None) or "").strip()
+    if audit_file:
+        ap_path = Path(audit_file).expanduser().resolve()
+        if not ap_path.is_file():
+            print(f"ERROR: --audit-file not found: {ap_path}", file=sys.stderr)
+            return 2
+        try:
+            audit_obj = json.loads(ap_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            print(f"ERROR: invalid --audit-file JSON ({ap_path}): {exc}", file=sys.stderr)
+            return 2
+        verdict = str(
+            (audit_obj.get("evaluation") or {}).get("verdict")
+            if isinstance(audit_obj.get("evaluation"), dict)
+            else audit_obj.get("verdict") or ""
+        ).lower()
+        summary = str(
+            (audit_obj.get("evaluation") or {}).get("summary")
+            if isinstance(audit_obj.get("evaluation"), dict)
+            else audit_obj.get("summary") or ""
+        )
+        if verdict == "fail":
+            print(f"ERROR: refusing to launch — data audit FAILED ({ap_path}): {summary}", file=sys.stderr)
+            return 2
+        if verdict not in ("pass", "warn"):
+            print(f"ERROR: --audit-file missing valid verdict ('pass'|'warn'|'fail'): {ap_path}", file=sys.stderr)
+            return 2
     script_bytes = local_script.read_bytes()
     if not script_bytes.strip():
         print(f"ERROR: refusing to launch empty script: {local_script}", file=sys.stderr)
@@ -292,8 +1249,8 @@ def cmd_launch(args: argparse.Namespace) -> int:
         f"chmod +x {shlex.quote(remote_script)} && "
         f"wc -c < {shlex.quote(remote_script)}"
     )
-    up_cmd = cb.colab_cmd("ssh", "-s", sess, "--", upload_cmd_str)
-    r_up = subprocess.run(up_cmd, input=script_bytes, capture_output=True, timeout=60)
+    up_cmd, env = cb.colab_exec_spec("ssh", "-s", sess, "--", upload_cmd_str, account=acct)
+    r_up = subprocess.run(up_cmd, env=env, input=script_bytes, capture_output=True, timeout=60)
     if r_up.returncode != 0:
         err = r_up.stderr.decode("utf-8", errors="ignore").strip()
         print(f"ERROR: step-1 upload failed (rc={r_up.returncode}): {err}", file=sys.stderr)
@@ -316,7 +1273,7 @@ def cmd_launch(args: argparse.Namespace) -> int:
     if script_args and script_args[0] == "--":
         script_args = script_args[1:]
     quoted_args = " ".join(shlex.quote(a) for a in script_args)
-    run_line = f"env PYTHONUNBUFFERED=1 {runner} {shlex.quote(remote_script)}"
+    run_line = f'env PYTHONUNBUFFERED=1 HF_TOKEN_PATH="${{HF_TOKEN_PATH:-$HOME/.cache/huggingface/token}}" {runner} {shlex.quote(remote_script)}'
     if quoted_args:
         run_line += f" {quoted_args}"
 
@@ -329,19 +1286,25 @@ def cmd_launch(args: argparse.Namespace) -> int:
         f"else echo \"COLAB_SYNC_STATE EXITED $pid\"; fi; "
         f"head -n 15 {shlex.quote(log_path)} 2>/dev/null || true"
     )
-    ln_cmd = cb.colab_cmd("ssh", "-s", sess, "--", launch_cmd_str)
-    r_ln = subprocess.run(ln_cmd, capture_output=True, text=True, timeout=max(30, int(args.verify_sec) + 30))
-    if r_ln.returncode != 0 and _is_ssh_429(r_ln):
-        time.sleep(max(0.0, args.retry_delay))
-        r_ln = subprocess.run(ln_cmd, capture_output=True, text=True, timeout=max(30, int(args.verify_sec) + 30))
+    launch_cmd_str, hf_stdin = _hf_auth_stdin_wrap(
+        launch_cmd_str, allow_hf_auth=not bool(getattr(args, "no_hf_auth", False))
+    )
+    r_ln = _ssh_run_with_429_retry(
+        sess,
+        launch_cmd_str,
+        account=acct,
+        input_bytes=hf_stdin,
+        timeout=max(30, int(args.verify_sec) + 30),
+        retry_delay=args.retry_delay,
+    )
     if r_ln.returncode != 0:
-        print(f"ERROR: step-2 detached launch failed (rc={r_ln.returncode}): {r_ln.stderr.strip()}", file=sys.stderr)
+        print(f"ERROR: step-2 detached launch failed (rc={r_ln.returncode}): {_decode_output(r_ln.stderr).strip()}", file=sys.stderr)
         return r_ln.returncode or 1
 
     state = "UNKNOWN"
     pid = "?"
     preview: list[str] = []
-    for ln in r_ln.stdout.splitlines():
+    for ln in _decode_output(r_ln.stdout).splitlines():
         if ln.startswith("COLAB_SYNC_STATE "):
             parts = ln.split()
             if len(parts) >= 3:
@@ -352,11 +1315,40 @@ def cmd_launch(args: argparse.Namespace) -> int:
     print(f"LAUNCHED pid={pid} state={state} bytes={remote_bytes} remote={remote_script} log={log_path}")
     if preview:
         print("\n".join(preview[:15]))
+
+    if sync_dst and float(sync_every or 0.0) > 0:
+        sync_src = (getattr(args, "sync_src", None) or "").strip() or remote_dir
+        ws_rc, ws_msg = _start_watch_sync(
+            sess=sess,
+            src=sync_src,
+            dst=sync_dst,
+            every_min=float(sync_every),
+            remote_dir=remote_dir,
+            name=f"{stem}_sync",
+            watch_pid_file=pid_file,
+            excludes=getattr(args, "sync_exclude", None) or [],
+            verify_sec=min(float(args.verify_sec), 1.5),
+            retry_delay=float(args.retry_delay),
+            account=acct,
+            allow_hf_auth=not bool(getattr(args, "no_hf_auth", False)),
+        )
+        if ws_rc != 0:
+            print(f"WARNING: main job launched, but companion watch-sync failed: {ws_msg}", file=sys.stderr)
+            return ws_rc
+        print(ws_msg)
+    elif not sync_dst:
+        print(
+            f">>> NOTE: `{local_script.name}` launched without --sync-dst (no automatic off-machine backup). "
+            f"For >30m runs pass `--sync-every 15 --sync-dst hf://buckets/<ns>/<bucket>/{sess}/runs`; "
+            f"for <=30m runs flush outputs via `colab-sync watch-sync -s {sess} --src {remote_dir} --dst hf://buckets/<ns>/<bucket>/{sess} --once` before stopping.",
+            file=sys.stderr,
+        )
     return 0
 
 
 def cmd_exec(args: argparse.Namespace) -> int:
     sess = _check_session_owner(args.session)
+    acct = _resolve_sess_acct(sess, account=str(getattr(args, "account", "") or ""))
     if bool(args.file) == bool(args.code):
         print("ERROR: pass exactly one of -f/--file or -c/--code", file=sys.stderr)
         return 2
@@ -377,9 +1369,9 @@ def cmd_exec(args: argparse.Namespace) -> int:
                 return 2
             target = str(p)
 
-        cmd = cb.colab_cmd("exec", "-s", sess, "--timeout", str(args.timeout), "-f", target)
+        cmd, env = cb.colab_exec_spec("exec", "-s", sess, "--timeout", str(args.timeout), "-f", target, account=acct)
         hard_limit = max(1.0, float(args.timeout) + float(args.grace))
-        proc = subprocess.Popen(cmd, start_new_session=True)
+        proc = subprocess.Popen(cmd, env=env, start_new_session=True)
         try:
             return proc.wait(timeout=hard_limit)
         except subprocess.TimeoutExpired:
@@ -425,7 +1417,9 @@ def _sanitize_key_part(raw: str) -> str:
     return re.sub(r"[^A-Za-z0-9._-]+", "", raw.strip()).strip("._-") or "unknown"
 
 
-def _probe_remote_jit_key(sess: str, *, remote_python: str = "python3", pkg: str = "torch", tag: str = "") -> str:
+def _probe_remote_jit_key(
+    sess: str, *, remote_python: str = "python3", pkg: str = "torch", tag: str = "", account: str = ""
+) -> str:
     """Query GPU SM arch, CUDA, Python, and target package version inside the VM."""
     py_probe = (
         "import importlib.metadata as m, re, subprocess, sys; "
@@ -453,7 +1447,9 @@ def _probe_remote_jit_key(sess: str, *, remote_python: str = "python3", pkg: str
         "print('COLAB_JIT_KEY', f'{cc}-{cu}-{pyv}-{pkg}{ver}')\n"
     )
     remote_cmd = f"{shlex.quote(remote_python)} -c {shlex.quote(py_probe)}"
-    r = subprocess.run(cb.colab_cmd("ssh", "-s", sess, "--", remote_cmd), capture_output=True, text=True, timeout=30)
+    acct = _resolve_sess_acct(sess, account=account)
+    cmd, env = cb.colab_exec_spec("ssh", "-s", sess, "--", remote_cmd, account=acct)
+    r = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=30)
     if r.returncode != 0:
         raise SystemExit(f"ERROR: failed to probe remote JIT key (rc={r.returncode}): {r.stderr.strip()}")
     key = ""
@@ -467,22 +1463,52 @@ def _probe_remote_jit_key(sess: str, *, remote_python: str = "python3", pkg: str
     return key
 
 
-def _resolve_jit_key(args: argparse.Namespace, sess: str) -> str:
+def _resolve_jit_key(args: argparse.Namespace, sess: str, *, account: str = "") -> str:
     if getattr(args, "key", None):
         key = args.key.strip()
         if not JIT_KEY_RE.fullmatch(key):
             raise SystemExit(f"ERROR: invalid --key {key!r} (allowed: [A-Za-z0-9._-]+)")
         return key
-    return _probe_remote_jit_key(sess, remote_python=args.python, pkg=args.pkg, tag=args.tag or "")
+    return _probe_remote_jit_key(sess, remote_python=args.python, pkg=args.pkg, tag=args.tag or "", account=account)
 
 
-def _validate_remote_uri(uri: str) -> str:
+def _validate_remote_uri(uri: str, *, allow_hf_repo: bool = True) -> str:
     clean = uri.strip().rstrip("/")
-    if not (clean.startswith(("hf://buckets/", "gs://", "s3://")) or ":" in clean):
-        raise SystemExit(
-            f"ERROR: unsupported --remote URI {uri!r}. Expected hf://buckets/..., gs://..., s3://..., or rclone remote:path"
+    if clean.startswith("hf://"):
+        if clean.startswith("hf://buckets/"):
+            parts = [p for p in clean[len("hf://buckets/") :].split("/") if p]
+            if len(parts) >= 2:
+                return clean
+            raise SystemExit(
+                f"ERROR: invalid HF bucket URI {uri!r}. Expected hf://buckets/<namespace>/<bucket>(/<prefix>)"
+            )
+        if allow_hf_repo and _parse_hf_repo_uri(clean) is not None:
+            return clean
+        exp = (
+            "hf://buckets/<ns>/<bucket>(/<prefix>), hf://datasets/<ns>/<repo>(/<path>), hf://models/<ns>/<repo>(/<path>)"
+            if allow_hf_repo
+            else "hf://buckets/<ns>/<bucket>(/<prefix>)"
         )
-    return clean
+        raise SystemExit(
+            f"ERROR: unsupported hf:// URI {uri!r}. Expected {exp}, gs://..., s3://..., or rclone remote:path"
+        )
+    if clean.startswith(("gs://", "s3://")):
+        if clean.split("://", 1)[1].strip("/"):
+            return clean
+        raise SystemExit(f"ERROR: invalid remote bucket URI {uri!r}")
+    if "://" in clean:
+        raise SystemExit(
+            f"ERROR: unsupported URI scheme {uri!r}. Expected hf://buckets/..., "
+            + ("hf://datasets/..., hf://models/..., " if allow_hf_repo else "")
+            + "gs://..., s3://..., or rclone remote:path"
+        )
+    if ":" in clean and not clean.startswith(":") and not clean.endswith(":"):
+        return clean
+    raise SystemExit(
+        f"ERROR: unsupported remote URI {uri!r}. Expected hf://buckets/..., "
+        + ("hf://datasets/..., hf://models/..., " if allow_hf_repo else "")
+        + "gs://..., s3://..., or rclone remote:path"
+    )
 
 
 def _build_remote_store_cmds(remote_uri: str, key: str, tar_path: str) -> tuple[str, str]:
@@ -521,14 +1547,16 @@ def _build_remote_store_cmds(remote_uri: str, key: str, tar_path: str) -> tuple[
 
 def cmd_jit_key(args: argparse.Namespace) -> int:
     sess = _check_session_owner(args.session)
-    print(_probe_remote_jit_key(sess, remote_python=args.python, pkg=args.pkg, tag=args.tag or ""))
+    acct = _resolve_sess_acct(sess, account=str(getattr(args, "account", "") or ""))
+    print(_probe_remote_jit_key(sess, remote_python=args.python, pkg=args.pkg, tag=args.tag or "", account=acct))
     return 0
 
 
 def cmd_jit_save(args: argparse.Namespace) -> int:
     sess = _check_session_owner(args.session)
-    remote_uri = _validate_remote_uri(args.remote)
-    key = _resolve_jit_key(args, sess)
+    acct = _resolve_sess_acct(sess, account=str(getattr(args, "account", "") or ""))
+    remote_uri = _validate_remote_uri(args.remote, allow_hf_repo=False)
+    key = _resolve_jit_key(args, sess, account=acct)
     dirs = list(DEFAULT_JIT_CACHE_DIRS) + [d.strip() for d in (args.extra_dir or []) if d.strip()]
     tar_path = f"/tmp/colab_jit_{key}.tar.gz"
     up_cmd, _ = _build_remote_store_cmds(remote_uri, key, tar_path)
@@ -544,8 +1572,8 @@ def cmd_jit_save(args: argparse.Namespace) -> int:
         f"{up_cmd}; rm -f {q_tar}; "
         f"echo \"COLAB_JIT_SAVED $BYTES ${{#EXISTING[@]}}\""
     )
-    cmd = cb.colab_cmd("ssh", "-s", sess, "--", f"bash -lc {shlex.quote(remote_script)}")
-    r = subprocess.run(cmd, capture_output=True, text=True, timeout=args.timeout)
+    cmd, env = cb.colab_exec_spec("ssh", "-s", sess, "--", f"bash -lc {shlex.quote(remote_script)}", account=acct)
+    r = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=args.timeout)
     if r.returncode != 0:
         print(f"ERROR: jit-save failed (rc={r.returncode}): {r.stderr.strip() or r.stdout.strip()}", file=sys.stderr)
         return r.returncode or 1
@@ -566,8 +1594,9 @@ def cmd_jit_save(args: argparse.Namespace) -> int:
 
 def cmd_jit_load(args: argparse.Namespace) -> int:
     sess = _check_session_owner(args.session)
-    remote_uri = _validate_remote_uri(args.remote)
-    key = _resolve_jit_key(args, sess)
+    acct = _resolve_sess_acct(sess, account=str(getattr(args, "account", "") or ""))
+    remote_uri = _validate_remote_uri(args.remote, allow_hf_repo=False)
+    key = _resolve_jit_key(args, sess, account=acct)
     tar_path = f"/tmp/colab_jit_{key}.tar.gz"
     _, dn_cmd = _build_remote_store_cmds(remote_uri, key, tar_path)
 
@@ -582,8 +1611,8 @@ def cmd_jit_load(args: argparse.Namespace) -> int:
         f"  rm -f {q_tar}; echo 'COLAB_JIT_MISS'; "
         f"fi"
     )
-    cmd = cb.colab_cmd("ssh", "-s", sess, "--", f"bash -lc {shlex.quote(remote_script)}")
-    r = subprocess.run(cmd, capture_output=True, text=True, timeout=args.timeout)
+    cmd, env = cb.colab_exec_spec("ssh", "-s", sess, "--", f"bash -lc {shlex.quote(remote_script)}", account=acct)
+    r = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=args.timeout)
     if r.returncode != 0:
         print(f"ERROR: jit-load failed (rc={r.returncode}): {r.stderr.strip() or r.stdout.strip()}", file=sys.stderr)
         return r.returncode or 1
@@ -598,6 +1627,2899 @@ def cmd_jit_load(args: argparse.Namespace) -> int:
             print(f"JIT_CACHE_MISS key={key} remote={remote_uri}/{key}")
             return 0
     print(f"JIT_CACHE_MISS key={key} remote={remote_uri}/{key}")
+    return 0
+
+
+DEFAULT_SYNC_VM_EXCLUDES = (
+    ".hf_token",
+    ".netrc",
+    "token",
+    ".env",
+    "*.pem",
+    "*.key",
+    ".git",
+    ".git/*",
+    "__pycache__",
+    "__pycache__/*",
+    "*.pyc",
+    "*.pyo",
+    "*.pid",
+    "watch_sync.*",
+    "sync_vm.*",
+    "*_sync.*",
+    ".colab_*",
+    "*.tmp",
+    "*.part",
+    "*.partial",
+    "*.lock",
+    "*.sqlite-wal",
+    "*.sqlite-shm",
+    "*.sqlite-journal",
+    "*.db-wal",
+    "*.db-shm",
+)
+
+_UNPACKED_SYMLINK_PREFIXES = ("/content/hf_cache", "/content/venvs")
+
+
+def _norm_remote_posix(raw: str) -> str:
+    cleaned = "/" + "/".join(p for p in raw.strip().replace("\\", "/").split("/") if p and p != ".")
+    if "/../" in cleaned or cleaned.endswith("/..") or cleaned == "/":
+        raise SystemExit(f"ERROR: invalid remote path: {raw!r}")
+    return cleaned
+
+
+def _check_source_vm_access(old_sess: str, me: str, *, allow_team: bool) -> None:
+    """Enforce owner isolation when pulling data from a source VM."""
+    clean = old_sess.strip()
+    if not clean or clean.startswith("-"):
+        raise SystemExit(f"ERROR: invalid source session name: {old_sess!r}")
+    enforce = cb.is_shared_board() or os.environ.get("COLAB_BOARD_ENFORCE_OWNER") == "1"
+    if not enforce:
+        return
+    src_owner = cb.parse_owner(clean) if "-" in clean else me
+    if src_owner == me:
+        return
+    ep = cb.lookup_local_endpoint(clean)
+    opted_in = False
+    with cb.locked_board(write=False) as st:
+        for rec in st.get("active", {}).values():
+            if rec.get("session") == clean or (ep and rec.get("endpoint") == ep):
+                opted_in = cb.team_prestage_allowed(rec)
+                src_owner = str(rec.get("owner") or src_owner)
+                break
+    if src_owner == me:
+        return
+    if not (allow_team and (opted_in or cb.team_prestage_allowed(None))):
+        raise SystemExit(
+            f"ERROR: cross-owner sync-vm from '{clean}' (owner '{src_owner}') requires --allow-team "
+            f"and target opt-in (register --allow-prestage or COLAB_BOARD_ALLOW_TEAM_PRESTAGE=1)"
+        )
+
+
+def _parse_proxy_expiry(meta: dict[str, str]) -> float:
+    raw_exp = meta.get("token_expires_at", "").strip()
+    if raw_exp:
+        try:
+            from datetime import datetime, timezone
+
+            norm = raw_exp[:-1] + "+00:00" if raw_exp.endswith("Z") else raw_exp
+            dt = datetime.fromisoformat(norm)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.timestamp()
+        except Exception:
+            pass
+    tok = meta.get("token", "").strip()
+    parts = tok.split(".")
+    if len(parts) >= 2:
+        try:
+            pad = parts[1] + "=" * (-len(parts[1]) % 4)
+            payload = json.loads(base64.urlsafe_b64decode(pad).decode("utf-8"))
+            if isinstance(payload, dict) and payload.get("exp"):
+                return float(payload["exp"])
+        except Exception:
+            pass
+    return 0.0
+
+
+def _load_fresh_proxy_meta(sess: str, *, account: str = "", min_ttl_sec: float = 2400.0) -> tuple[str, str, float]:
+    """Load runtime proxy URL + fresh token from owning account sessions.json (refreshes via `colab sessions` if near expiry)."""
+    acct = _resolve_sess_acct(sess, account=account)
+    meta = _load_session_meta(sess, account=acct)
+    exp = _parse_proxy_expiry(meta)
+    now = time.time()
+    needs_refresh = not meta.get("url") or not meta.get("token") or (exp > 0 and (exp - now) < min_ttl_sec)
+    if needs_refresh and os.environ.get("COLAB_SYNC_SKIP_TOKEN_REFRESH") != "1":
+        with contextlib_suppress_subprocess():
+            cmd, env = cb.colab_exec_spec("sessions", account=acct)
+            subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=15)
+        meta = _load_session_meta(sess, account=acct)
+        exp = _parse_proxy_expiry(meta)
+    url = meta.get("url", "").strip().rstrip("/")
+    tok = meta.get("token", "").strip()
+    if not url or not tok:
+        raise SystemExit(
+            f"ERROR: missing proxy url/token for '{sess}' in {cb.sessions_path(account=acct)}; run `colab sessions` first"
+        )
+    return url, tok, exp
+
+
+class contextlib_suppress_subprocess:
+    def __enter__(self) -> None:
+        return None
+
+    def __exit__(self, *_exc: object) -> bool:
+        return True
+
+
+def _resolve_vm_sync_pairs(
+    srcs: list[str],
+    dest: str | None,
+    *,
+    allow_unpacked_symlinks: bool = False,
+) -> list[tuple[str, str]]:
+    """Map --src list + optional --dest into deterministic (old_abs, new_abs) pairs."""
+    norm_srcs = [_norm_remote_posix(s) for s in srcs]
+    if not allow_unpacked_symlinks:
+        for s in norm_srcs:
+            for pref in _UNPACKED_SYMLINK_PREFIXES:
+                if s == pref or s.startswith(pref + "/"):
+                    raise SystemExit(
+                        f"ERROR: '{s}' contains symlinks (hf_cache/venvs); HTTP /files dereferences symlinks and "
+                        f"doubles storage. Re-pull weights with `hf` or rebuild venvs on the new VM "
+                        f"(pass --allow-unpacked-symlinks to force)."
+                    )
+    if not dest:
+        return [(s, s) for s in norm_srcs]
+    norm_dest = _norm_remote_posix(dest)
+    if len(norm_srcs) == 1:
+        return [(norm_srcs[0], norm_dest)]
+    pairs: list[tuple[str, str]] = []
+    seen_dsts: set[str] = set()
+    for s in norm_srcs:
+        d = f"{norm_dest.rstrip('/')}/{PurePosixPath(s).name}"
+        if d in seen_dsts:
+            raise SystemExit(f"ERROR: duplicate target basename under --dest for --src paths: {d}")
+        seen_dsts.add(d)
+        pairs.append((s, d))
+    return pairs
+
+
+def _crawl_remote_vm_manifest(
+    proxy_url: str,
+    proxy_token: str,
+    pairs: list[tuple[str, str]],
+    excludes: tuple[str, ...],
+) -> tuple[int, int, int]:
+    """Walk Old VM /api/contents to count matching files, bytes, and excluded items without touching either VM disk."""
+    files_cnt = 0
+    total_bytes = 0
+    excluded_cnt = 0
+    for src_root, _dst_root in pairs:
+        api_root = src_root.lstrip("/")
+        st, raw = _rest_proxy_get(proxy_url, proxy_token, f"api/contents/{urllib.parse.quote(api_root, safe='/')}?content=1", timeout_sec=12.0)
+        if st != 200 or not raw:
+            raise SystemExit(f"ERROR: cannot inspect source path '{src_root}' on Old VM (HTTP {st})")
+        root_data = json.loads(raw)
+        if root_data.get("type") == "file":
+            name = str(root_data.get("name") or PurePosixPath(src_root).name)
+            if _matches_any_glob(name, name, excludes):
+                excluded_cnt += 1
+            else:
+                files_cnt += 1
+                total_bytes += int(root_data.get("size") or 0)
+            continue
+
+        queue: list[tuple[str, str]] = [(api_root, "")]
+        while queue:
+            cur_api, rel_dir = queue.pop(0)
+            st, raw = _rest_proxy_get(proxy_url, proxy_token, f"api/contents/{urllib.parse.quote(cur_api, safe='/')}?content=1", timeout_sec=12.0)
+            if st != 200 or not raw:
+                raise SystemExit(f"ERROR: cannot read directory '/{cur_api}' on Old VM (HTTP {st})")
+            data = json.loads(raw)
+            for item in data.get("content") or []:
+                nm = str(item.get("name") or "")
+                if not nm:
+                    continue
+                rel = f"{rel_dir}/{nm}" if rel_dir else nm
+                if _matches_any_glob(nm, rel, excludes):
+                    excluded_cnt += 1
+                    continue
+                c_api = str(item.get("path") or f"{cur_api}/{nm}").lstrip("/")
+                if item.get("type") == "directory":
+                    queue.append((c_api, rel))
+                else:
+                    files_cnt += 1
+                    total_bytes += int(item.get("size") or 0)
+    return files_cnt, total_bytes, excluded_cnt
+
+
+def _build_sync_vm_worker_py(
+    *,
+    src_url: str,
+    token_file: str,
+    pairs: list[tuple[str, str]],
+    excludes: tuple[str, ...],
+    workers: int,
+    chunk_bytes: int,
+    status_file: str,
+) -> str:
+    """Generate a self-contained, zero-GPU HTTPS Runtime Proxy puller for New VM."""
+    cfg = {
+        "src_url": src_url.rstrip("/"),
+        "token_file": token_file,
+        "pairs": pairs,
+        "excludes": list(excludes),
+        "workers": max(1, int(workers)),
+        "chunk_bytes": max(1024 * 1024, int(chunk_bytes)),
+        "status_file": status_file,
+    }
+    cfg_json = json.dumps(cfg, indent=2)
+    return f"""#!/usr/bin/env python3
+from __future__ import annotations
+
+import concurrent.futures
+from datetime import datetime, timezone
+import email.utils
+import fnmatch
+import json
+import os
+from pathlib import Path
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+CFG = json.loads({cfg_json!r})
+SRC_URL = CFG["src_url"].rstrip("/")
+TOKEN_FILE = Path(CFG["token_file"])
+TOKEN = TOKEN_FILE.read_text(encoding="utf-8").strip()
+try:
+    TOKEN_FILE.unlink()
+except OSError:
+    pass
+
+HDRS = {{
+    "X-Colab-Runtime-Proxy-Token": TOKEN,
+    "X-Colab-Client-Agent": "colab-cli",
+}}
+EXCLUDES = tuple(CFG["excludes"])
+WORKERS = max(1, int(CFG["workers"]))
+CHUNK_BYTES = max(1024 * 1024, int(CFG["chunk_bytes"]))
+STATUS_FILE = CFG["status_file"]
+
+_STAT_LOCK = threading.Lock()
+_STATE = {{
+    "state": "crawling",
+    "src_url": SRC_URL,
+    "pairs": CFG["pairs"],
+    "files_total": 0,
+    "files_done": 0,
+    "files_skipped": 0,
+    "files_failed": 0,
+    "bytes_total": 0,
+    "bytes_done": 0,
+    "speed_mib_s": 0.0,
+    "started_at": time.time(),
+    "updated_at": time.time(),
+    "error": "",
+}}
+
+
+def write_status() -> None:
+    with _STAT_LOCK:
+        _STATE["updated_at"] = time.time()
+        elapsed = max(0.001, _STATE["updated_at"] - _STATE["started_at"])
+        _STATE["elapsed_sec"] = round(elapsed, 2)
+        _STATE["speed_mib_s"] = round((_STATE["bytes_done"] / (1024 * 1024)) / elapsed, 2)
+        payload = json.dumps(_STATE, indent=2) + "\\n"
+    parent = os.path.dirname(STATUS_FILE)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp = f"{{STATUS_FILE}}.tmp.{{os.getpid()}}"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write(payload)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, STATUS_FILE)
+
+
+def parse_mtime(raw: str | None) -> float:
+    if not raw:
+        return 0.0
+    s = str(raw).strip()
+    try:
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except Exception:
+        pass
+    try:
+        return email.utils.parsedate_to_datetime(s).timestamp()
+    except Exception:
+        return 0.0
+
+
+def matches_exclude(name: str, rel: str) -> bool:
+    for pat in EXCLUDES:
+        if fnmatch.fnmatch(name, pat) or fnmatch.fnmatch(rel, pat):
+            return True
+    return False
+
+
+def with_retries(fn):
+    delays = (0.5, 1.5, 3.0)
+    last_exc = None
+    for i in range(len(delays) + 1):
+        try:
+            return fn()
+        except urllib.error.HTTPError as exc:
+            last_exc = exc
+            if exc.code in (401, 403, 404) or i == len(delays):
+                raise
+        except Exception as exc:
+            last_exc = exc
+            if i == len(delays):
+                raise
+        time.sleep(delays[i])
+    raise last_exc  # pragma: no cover
+
+
+def api_contents(api_path: str) -> dict:
+    q = urllib.parse.quote(api_path.strip("/"), safe="/")
+    url = f"{{SRC_URL}}/api/contents/{{q}}?content=1"
+
+    def _do():
+        req = urllib.request.Request(url, headers=HDRS)
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            return json.loads(resp.read().decode("utf-8", errors="replace"))
+
+    return with_retries(_do)
+
+
+def head_file(api_path: str) -> tuple[int, bool, float]:
+    q = urllib.parse.quote(api_path.lstrip("/"), safe="/")
+    url = f"{{SRC_URL}}/files/{{q}}"
+
+    def _do():
+        req = urllib.request.Request(url, method="HEAD", headers=HDRS)
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            sz_s = resp.headers.get("X-File-Size") or resp.headers.get("Content-Length") or "0"
+            sz = int(sz_s) if str(sz_s).isdigit() else 0
+            rng = "bytes" in (resp.headers.get("Accept-Ranges") or "").lower()
+            mt = parse_mtime(resp.headers.get("Last-Modified"))
+            return sz, rng, mt
+
+    return with_retries(_do)
+
+
+def crawl_all() -> list[tuple[str, str, int | None, float]]:
+    items: list[tuple[str, str, int | None, float]] = []
+    for src_abs, dst_abs in CFG["pairs"]:
+        api_root = src_abs.lstrip("/")
+        root_d = api_contents(api_root)
+        if root_d.get("type") == "file":
+            nm = str(root_d.get("name") or os.path.basename(src_abs))
+            if not matches_exclude(nm, nm):
+                items.append((api_root, dst_abs, root_d.get("size"), parse_mtime(root_d.get("last_modified"))))
+            continue
+
+        dirs = [(api_root, "")]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, WORKERS)) as pool:
+            while dirs:
+                futs = {{pool.submit(api_contents, d[0]): d for d in dirs}}
+                dirs = []
+                for fut in concurrent.futures.as_completed(futs):
+                    cur_api, rel_dir = futs[fut]
+                    data = fut.result()
+                    for entry in data.get("content") or []:
+                        nm = str(entry.get("name") or "")
+                        if not nm:
+                            continue
+                        rel = f"{{rel_dir}}/{{nm}}" if rel_dir else nm
+                        if matches_exclude(nm, rel):
+                            continue
+                        c_api = str(entry.get("path") or f"{{cur_api}}/{{nm}}").lstrip("/")
+                        if entry.get("type") == "directory":
+                            dirs.append((c_api, rel))
+                        else:
+                            items.append((
+                                c_api,
+                                os.path.join(dst_abs, rel),
+                                entry.get("size"),
+                                parse_mtime(entry.get("last_modified")),
+                            ))
+    return items
+
+
+def can_skip_local(dst_file: str, est_size: int | None, rmtime: float) -> tuple[bool, int]:
+    if not os.path.isfile(dst_file) or est_size is None:
+        return False, 0
+    try:
+        st = os.stat(dst_file)
+    except OSError:
+        return False, 0
+    if st.st_size == int(est_size) and (rmtime <= 0 or abs(st.st_mtime - rmtime) <= 2.0 or st.st_mtime >= rmtime):
+        return True, st.st_size
+    return False, 0
+
+
+def stream_whole_file(api_path: str, dst_file: str, rmtime: float) -> int:
+    q = urllib.parse.quote(api_path.lstrip("/"), safe="/")
+    url = f"{{SRC_URL}}/files/{{q}}"
+    part = f"{{dst_file}}.part"
+    os.makedirs(os.path.dirname(dst_file) or ".", exist_ok=True)
+
+    def _do() -> int:
+        req = urllib.request.Request(url, headers=HDRS)
+        written = 0
+        with urllib.request.urlopen(req, timeout=60) as resp, open(part, "wb") as out:
+            while True:
+                buf = resp.read(1024 * 1024)
+                if not buf:
+                    break
+                out.write(buf)
+                written += len(buf)
+            out.flush()
+            os.fsync(out.fileno())
+        return written
+
+    total = with_retries(_do)
+    if rmtime > 0:
+        os.utime(part, (rmtime, rmtime))
+    os.replace(part, dst_file)
+    return total
+
+
+def fetch_range_chunk(api_path: str, fd: int, start: int, end: int) -> int:
+    q = urllib.parse.quote(api_path.lstrip("/"), safe="/")
+    url = f"{{SRC_URL}}/files/{{q}}"
+
+    def _do() -> int:
+        hdr = dict(HDRS)
+        hdr["Range"] = f"bytes={{start}}-{{end}}"
+        req = urllib.request.Request(url, headers=hdr)
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            status = int(getattr(resp, "status", 200))
+            if status != 206:
+                raise RuntimeError(f"expected 206 Partial Content, got {{status}}")
+            offset = start
+            got = 0
+            while True:
+                buf = resp.read(1024 * 1024)
+                if not buf:
+                    break
+                os.pwrite(fd, buf, offset)
+                offset += len(buf)
+                got += len(buf)
+            return got
+
+    return with_retries(_do)
+
+
+def main() -> int:
+    write_status()
+    try:
+        items = crawl_all()
+        tot_bytes = sum(int(x[2] or 0) for x in items)
+        with _STAT_LOCK:
+            _STATE["state"] = "syncing"
+            _STATE["files_total"] = len(items)
+            _STATE["bytes_total"] = tot_bytes
+        write_status()
+        print(f"[sync-vm] manifest: {{len(items)}} files (~{{tot_bytes / (1024 * 1024):.2f}} MiB)", flush=True)
+
+        small_or_unknown: list[tuple[str, str, int | None, float]] = []
+        large_files: list[tuple[str, str, int, float]] = []
+        for api_path, dst_file, est_sz, rmtime in items:
+            skip, sk_bytes = can_skip_local(dst_file, est_sz, rmtime)
+            if skip:
+                with _STAT_LOCK:
+                    _STATE["files_skipped"] += 1
+                    _STATE["bytes_done"] += sk_bytes
+                continue
+            if est_sz is not None and int(est_sz) > CHUNK_BYTES:
+                large_files.append((api_path, dst_file, int(est_sz), rmtime))
+            else:
+                small_or_unknown.append((api_path, dst_file, est_sz, rmtime))
+
+        write_status()
+        last_stat = time.monotonic()
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=WORKERS) as pool:
+            futs = {{pool.submit(stream_whole_file, ap, df, mt): (ap, df) for ap, df, _sz, mt in small_or_unknown}}
+            for fut in concurrent.futures.as_completed(futs):
+                ap, df = futs[fut]
+                try:
+                    n = fut.result()
+                    with _STAT_LOCK:
+                        _STATE["files_done"] += 1
+                        _STATE["bytes_done"] += n
+                except Exception as exc:
+                    with _STAT_LOCK:
+                        _STATE["files_failed"] += 1
+                        if not _STATE["error"]:
+                            _STATE["error"] = f"{{ap}}: {{exc}}"
+                    print(f"[sync-vm] ERR {{ap}}: {{exc}}", flush=True)
+                if time.monotonic() - last_stat >= 2.0:
+                    write_status()
+                    last_stat = time.monotonic()
+
+            for api_path, dst_file, est_sz, rmtime in large_files:
+                try:
+                    real_sz, accepts_rng, h_mt = head_file(api_path)
+                    sz = real_sz if real_sz > 0 else est_sz
+                    mt = rmtime or h_mt
+                    if os.path.isfile(dst_file) and os.path.getsize(dst_file) == sz and (mt <= 0 or abs(os.path.getmtime(dst_file) - mt) <= 2.0):
+                        with _STAT_LOCK:
+                            _STATE["files_skipped"] += 1
+                            _STATE["bytes_done"] += sz
+                        continue
+                    if not accepts_rng or sz <= CHUNK_BYTES:
+                        n = stream_whole_file(api_path, dst_file, mt)
+                        with _STAT_LOCK:
+                            _STATE["files_done"] += 1
+                            _STATE["bytes_done"] += n
+                        continue
+
+                    part = f"{{dst_file}}.part"
+                    os.makedirs(os.path.dirname(dst_file) or ".", exist_ok=True)
+                    fd = os.open(part, os.O_CREAT | os.O_RDWR, 0o644)
+                    try:
+                        os.ftruncate(fd, sz)
+                        ranges = [(off, min(off + CHUNK_BYTES - 1, sz - 1)) for off in range(0, sz, CHUNK_BYTES)]
+                        cfuts = [pool.submit(fetch_range_chunk, api_path, fd, s, e) for s, e in ranges]
+                        for cf in concurrent.futures.as_completed(cfuts):
+                            got = cf.result()
+                            with _STAT_LOCK:
+                                _STATE["bytes_done"] += got
+                            if time.monotonic() - last_stat >= 2.0:
+                                write_status()
+                                last_stat = time.monotonic()
+                        os.fsync(fd)
+                    finally:
+                        os.close(fd)
+                    if mt > 0:
+                        os.utime(part, (mt, mt))
+                    os.replace(part, dst_file)
+                    with _STAT_LOCK:
+                        _STATE["files_done"] += 1
+                except Exception as exc:
+                    with _STAT_LOCK:
+                        _STATE["files_failed"] += 1
+                        if not _STATE["error"]:
+                            _STATE["error"] = f"{{api_path}}: {{exc}}"
+                    print(f"[sync-vm] ERR {{api_path}}: {{exc}}", flush=True)
+                write_status()
+
+        with _STAT_LOCK:
+            _STATE["state"] = "error" if _STATE["files_failed"] > 0 else "done"
+        write_status()
+        print(
+            f"[sync-vm] {{_STATE['state'].upper()}} done={{_STATE['files_done']}} skipped={{_STATE['files_skipped']}} "
+            f"failed={{_STATE['files_failed']}} bytes={{_STATE['bytes_done']}} speed={{_STATE['speed_mib_s']}}MiB/s",
+            flush=True,
+        )
+        return 1 if _STATE["files_failed"] > 0 else 0
+    except Exception as exc:
+        with _STAT_LOCK:
+            _STATE["state"] = "error"
+            _STATE["error"] = str(exc)
+        write_status()
+        print(f"[sync-vm] FATAL: {{exc}}", flush=True)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+"""
+
+
+def _wait_sync_vm_rest(
+    new_sess: str,
+    status_file: str,
+    *,
+    account: str = "",
+    poll_sec: float = 2.0,
+) -> int:
+    """Poll remote sync_vm_status.json on New VM via zero-SSH REST until completion."""
+    meta = _load_session_meta(new_sess, account=account)
+    url, tok = meta.get("url", ""), meta.get("token", "")
+    if not url or not tok:
+        print(f"WARNING: cannot poll --wait via REST (missing proxy url/token for {new_sess})", file=sys.stderr)
+        return 0
+    rel = f"files/{urllib.parse.quote(status_file.lstrip('/'), safe='/')}"
+    last_line = ""
+    consecutive_misses = 0
+    while True:
+        code, raw = _rest_proxy_get(url, tok, rel, timeout_sec=10.0)
+        if code == 200 and raw:
+            consecutive_misses = 0
+            try:
+                st = json.loads(raw)
+            except Exception:
+                st = {}
+            if isinstance(st, dict) and st.get("state"):
+                state = str(st.get("state"))
+                msg = (
+                    f"[sync-vm] state={state} files={st.get('files_done', 0)}+{st.get('files_skipped', 0)}skip/"
+                    f"{st.get('files_total', 0)} bytes={int(st.get('bytes_done', 0)) / (1024 * 1024):.1f}/"
+                    f"{int(st.get('bytes_total', 0)) / (1024 * 1024):.1f}MiB speed={st.get('speed_mib_s', 0)}MiB/s"
+                )
+                if msg != last_line:
+                    print(msg, file=sys.stderr)
+                    last_line = msg
+                if state == "done":
+                    print(
+                        f"SYNC_VM_DONE from={st.get('src_url', '')} files={st.get('files_done', 0)} "
+                        f"skipped={st.get('files_skipped', 0)} bytes={st.get('bytes_done', 0)} speed={st.get('speed_mib_s', 0)}MiB/s"
+                    )
+                    return 0
+                if state == "error":
+                    print(f"ERROR: sync-vm failed on '{new_sess}': {st.get('error') or 'see log'}", file=sys.stderr)
+                    return 1
+        else:
+            consecutive_misses += 1
+            if consecutive_misses >= 10:
+                print(f"WARNING: sync-vm status poll returned HTTP {code}; check remote log on {new_sess}", file=sys.stderr)
+                return 1
+        time.sleep(max(0.5, poll_sec))
+
+
+def cmd_sync_vm(args: argparse.Namespace) -> int:
+    """Directly pre-warm a New VM by pulling data from Old VM's HTTPS Runtime Proxy."""
+    new_sess = _check_session_owner(args.session)
+    new_acct = _resolve_sess_acct(new_sess, account=str(getattr(args, "account", "") or ""))
+    me = cb.resolve_current_owner(strict=False)
+    old_sess = str(args.from_session).strip()
+    old_acct = _resolve_sess_acct(old_sess, account=str(getattr(args, "from_account", "") or ""))
+    _check_source_vm_access(old_sess, me, allow_team=bool(args.allow_team))
+    if old_sess == new_sess:
+        print(f"ERROR: source and target sessions must differ ({old_sess})", file=sys.stderr)
+        return 2
+
+    pairs = _resolve_vm_sync_pairs(
+        list(args.src or []),
+        args.dest,
+        allow_unpacked_symlinks=bool(args.allow_unpacked_symlinks),
+    )
+    all_excludes = DEFAULT_SYNC_VM_EXCLUDES + tuple(e.strip() for e in (args.exclude or []) if e.strip())
+
+    src_url, src_tok, _ = _load_fresh_proxy_meta(old_sess, account=old_acct, min_ttl_sec=2400.0)
+
+    min_free_gb = max(0.0, float(args.min_free_gb))
+    free_gb, free_src = _probe_free_disk_gb_rest(new_sess, account=new_acct)
+    if free_gb is None and min_free_gb > 0 and not args.dry_run:
+        free_gb, free_src = _probe_free_disk_gb_ssh(new_sess, account=new_acct, retry_delay=args.retry_delay)
+    if min_free_gb > 0 and not args.dry_run:
+        if free_gb is None:
+            print(
+                f"ERROR: unable to verify free disk on '{new_sess}' (pass --min-free-gb 0 to override)",
+                file=sys.stderr,
+            )
+            return 2
+        if free_gb < min_free_gb:
+            print(
+                f"ERROR: target VM '{new_sess}' has only {free_gb:.1f} GiB free (< --min-free-gb {min_free_gb:g} GiB)",
+                file=sys.stderr,
+            )
+            return 2
+
+    if args.dry_run:
+        files_cnt, tot_bytes, excl_cnt = _crawl_remote_vm_manifest(src_url, src_tok, pairs, all_excludes)
+        free_s = f"{free_gb:.1f}GiB({free_src})" if free_gb is not None else "unknown"
+        print(
+            f"DRY_RUN_SYNC_VM from={old_sess} to={new_sess} pairs={len(pairs)} files={files_cnt} "
+            f"excluded={excl_cnt} bytes={tot_bytes} ({tot_bytes / (1024 * 1024):.2f}MiB) free_disk={free_s}"
+        )
+        return 0
+
+    default_rdir = pairs[0][1] if (args.dest and len(pairs) == 1) else f"/content/{new_sess}"
+    rdir = (args.remote_dir or default_rdir).rstrip("/")
+    remote_script = f"{rdir}/.colab_sync_vm.py"
+    token_file = f"/tmp/.colab_sync_vm_{uuid.uuid4().hex[:10]}.tok"
+    log_path = args.log or f"{rdir}/sync_vm.log"
+    pid_file = args.pid_file or f"{rdir}/sync_vm.pid"
+    status_file = args.status_file or f"{rdir}/sync_vm_status.json"
+
+    worker_py = _build_sync_vm_worker_py(
+        src_url=src_url,
+        token_file=token_file,
+        pairs=pairs,
+        excludes=all_excludes,
+        workers=max(1, int(args.workers)),
+        chunk_bytes=max(1, int(round(float(args.chunk_mb) * 1024 * 1024))),
+        status_file=status_file,
+    )
+    script_bytes = worker_py.encode("utf-8")
+
+    # Step 1a: Upload ephemeral 0600 token file (auto-unlinked by worker on startup)
+    tok_cmd_str = (
+        f"umask 077 && mkdir -p {shlex.quote(rdir)} && "
+        f"cat > {shlex.quote(token_file)} && wc -c < {shlex.quote(token_file)}"
+    )
+    r_tok = _ssh_run_with_429_retry(
+        new_sess, tok_cmd_str, account=new_acct, input_bytes=(src_tok + "\n").encode("utf-8"), timeout=60, retry_delay=args.retry_delay
+    )
+    if r_tok.returncode != 0:
+        err = r_tok.stderr.decode("utf-8", errors="ignore").strip()
+        print(f"ERROR: sync-vm token upload failed (rc={r_tok.returncode}): {err}", file=sys.stderr)
+        return r_tok.returncode or 1
+
+    # Step 1b: Upload Python puller script with exact byte-count check
+    up_cmd_str = (
+        f"mkdir -p {shlex.quote(rdir)} && cat > {shlex.quote(remote_script)} && "
+        f"chmod 700 {shlex.quote(remote_script)} && wc -c < {shlex.quote(remote_script)}"
+    )
+    r_up = _ssh_run_with_429_retry(
+        new_sess, up_cmd_str, account=new_acct, input_bytes=script_bytes, timeout=60, retry_delay=args.retry_delay
+    )
+    if r_up.returncode != 0:
+        err = r_up.stderr.decode("utf-8", errors="ignore").strip()
+        print(f"ERROR: sync-vm worker upload failed (rc={r_up.returncode}): {err}", file=sys.stderr)
+        return r_up.returncode or 1
+    out_lines = [ln.strip() for ln in r_up.stdout.decode("utf-8", errors="ignore").splitlines() if ln.strip()]
+    remote_bytes = int(out_lines[-1]) if out_lines and out_lines[-1].isdigit() else -1
+    if remote_bytes != len(script_bytes):
+        print(
+            f"ERROR: sync-vm script byte mismatch (expected {len(script_bytes)}, remote {remote_bytes})",
+            file=sys.stderr,
+        )
+        return 1
+
+    # Step 2: Launch detached with zero-GPU + low CPU/IO priority
+    launch_cmd_str = (
+        f"cd {shlex.quote(rdir)} && "
+        f"IONICE=$(command -v ionice >/dev/null 2>&1 && echo 'ionice -c 3' || true) && "
+        f"setsid $IONICE env CUDA_VISIBLE_DEVICES= PYTHONUNBUFFERED=1 nice -n 19 python3 -u {shlex.quote(remote_script)} "
+        f"> {shlex.quote(log_path)} 2>&1 </dev/null & "
+        f"pid=$!; echo \"$pid\" > {shlex.quote(pid_file)}; "
+        f"sleep {args.verify_sec:g}; "
+        f"if kill -0 \"$pid\" 2>/dev/null; then echo \"COLAB_SYNC_STATE ALIVE $pid\"; "
+        f"else echo \"COLAB_SYNC_STATE EXITED $pid\"; fi; "
+        f"head -n 10 {shlex.quote(log_path)} 2>/dev/null || true"
+    )
+    r_ln = _ssh_run_with_429_retry(
+        new_sess,
+        launch_cmd_str,
+        account=new_acct,
+        timeout=max(30, int(args.verify_sec) + 30),
+        retry_delay=args.retry_delay,
+    )
+    if r_ln.returncode != 0:
+        print(f"ERROR: sync-vm detached launch failed (rc={r_ln.returncode}): {str(r_ln.stderr).strip()}", file=sys.stderr)
+        return r_ln.returncode or 1
+
+    state, pid = "UNKNOWN", "?"
+    preview: list[str] = []
+    for ln in str(r_ln.stdout).splitlines():
+        if ln.startswith("COLAB_SYNC_STATE "):
+            parts = ln.split()
+            if len(parts) >= 3:
+                state, pid = parts[1], parts[2]
+        else:
+            preview.append(ln)
+
+    free_s = f"{free_gb:.1f}GiB({free_src})" if free_gb is not None else "skipped"
+    print(
+        f"SYNC_VM pid={pid} state={state} from={old_sess} to={new_sess} pairs={len(pairs)} "
+        f"free_disk={free_s} status={status_file} log={log_path}"
+    )
+    if preview:
+        print("\n".join(preview[:10]))
+
+    if args.wait:
+        return _wait_sync_vm_rest(new_sess, status_file, account=new_acct)
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Experiment Patrol Probe (`inspect`): metrics + artifact data sanity + early-stop
+# ---------------------------------------------------------------------------
+
+INSPECT_JSON_MARKER = "INSPECT_JSON:"
+
+
+def _build_inspect_probe_script(
+    *,
+    remote_dir: str,
+    log_path: str = "",
+    artifact_globs: list[str] | None = None,
+    spec_path: str = "",
+    samples: int = 3,
+    tail_lines: int = 30,
+    extra_metric_keys: list[str] | None = None,
+) -> str:
+    """Build a self-contained stdlib-only remote Python probe for `colab-sync inspect`."""
+    cfg = {
+        "remote_dir": remote_dir,
+        "log_path": log_path,
+        "artifact_globs": list(artifact_globs or []),
+        "spec_path": spec_path,
+        "samples": max(0, min(10, int(samples))),
+        "tail_lines": max(5, min(200, int(tail_lines))),
+        "extra_metric_keys": list(extra_metric_keys or []),
+        "marker": INSPECT_JSON_MARKER,
+    }
+    cfg_json = json.dumps(cfg, ensure_ascii=False)
+    return f"""import csv, datetime, glob, json, math, os, re, shutil, subprocess, time
+from pathlib import Path
+
+CFG = json.loads({cfg_json!r})
+NOW = time.time()
+REMOTE_DIR = Path(CFG["remote_dir"])
+if not REMOTE_DIR.exists():
+    REMOTE_DIR = Path("/content")
+
+def _run(cmd, timeout=10):
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return r.returncode, r.stdout or "", r.stderr or ""
+    except Exception as exc:
+        return -1, "", str(exc)
+
+def _safe_float(v):
+    try:
+        f = float(v)
+        return f
+    except Exception:
+        return None
+
+def _is_nonfinite(v):
+    return isinstance(v, float) and (math.isnan(v) or math.isinf(v))
+
+def _trunc(s, n=160):
+    s = re.sub(r"\\s+", " ", str(s or "")).strip()
+    return s if len(s) <= n else (s[: n - 1] + "…")
+
+# 1. GPU telemetry
+gpus = []
+rc, out, _ = _run([
+    "nvidia-smi",
+    "--query-gpu=name,utilization.gpu,utilization.memory,memory.used,memory.total,power.draw,temperature.gpu",
+    "--format=csv,noheader,nounits",
+])
+if rc == 0:
+    for ln in out.splitlines():
+        parts = [p.strip() for p in ln.split(",")]
+        if len(parts) >= 7:
+            gpus.append({{
+                "name": parts[0],
+                "util_pct": _safe_float(parts[1]),
+                "mem_util_pct": _safe_float(parts[2]),
+                "vram_used_mib": _safe_float(parts[3]),
+                "vram_total_mib": _safe_float(parts[4]),
+                "power_w": _safe_float(parts[5]),
+                "temp_c": _safe_float(parts[6]),
+            }})
+
+# 2. Top processes
+procs = []
+rc, out, _ = _run(["ps", "-eo", "pid,pcpu,pmem,etime,cmd", "--sort=-pcpu"])
+if rc == 0:
+    for ln in out.splitlines()[1:]:
+        if "INSPECT_JSON:" in ln or "ps -eo pid,pcpu" in ln:
+            continue
+        procs.append(_trunc(ln, 140))
+        if len(procs) >= 8:
+            break
+
+# 3. Disk usage
+disk = {{}}
+try:
+    du = shutil.disk_usage("/content" if os.path.exists("/content") else str(REMOTE_DIR))
+    disk = {{
+        "total_gb": round(du.total / (1024 ** 3), 2),
+        "used_gb": round(du.used / (1024 ** 3), 2),
+        "free_gb": round(du.free / (1024 ** 3), 2),
+        "used_pct": round(du.used / du.total * 100.0, 1) if du.total else 0.0,
+    }}
+except Exception:
+    pass
+
+# 4. Off-machine RPO (last_sync.json)
+def _parse_ts_any(v):
+    if isinstance(v, (int, float)) and v > 0:
+        return float(v)
+    if isinstance(v, str) and v.strip():
+        s = v.strip()
+        fv = _safe_float(s)
+        if fv is not None and fv > 0:
+            return fv
+        try:
+            if s.endswith("Z"):
+                s = s[:-1] + "+00:00"
+            return datetime.datetime.fromisoformat(s).timestamp()
+        except Exception:
+            return 0.0
+    return 0.0
+
+sync_info = {{"found": False}}
+sync_cands = [REMOTE_DIR / "last_sync.json", REMOTE_DIR / "logs" / "last_sync.json", Path("/content/last_sync.json")]
+for sp in sync_cands:
+    if sp.is_file():
+        try:
+            d = json.loads(sp.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(d, dict):
+                ok_raw = d.get("ok")
+                rc_val = int(d.get("rc")) if d.get("rc") is not None else (0 if ok_raw else 1)
+                ok_flag = bool(ok_raw) if "ok" in d else (rc_val == 0)
+                att_utc = str(d.get("last_attempt_utc") or d.get("utc") or d.get("timestamp") or "").strip()
+                ts_ep = _parse_ts_any(d.get("ts"))
+                att_ep = _parse_ts_any(att_utc) or ts_ep
+                ok_ep = _parse_ts_any(d.get("last_ok_epoch")) or _parse_ts_any(d.get("last_ok_utc"))
+                if ok_flag and ok_ep <= 0:
+                    ok_ep = ts_ep or att_ep
+                ok_utc = str(d.get("last_ok_utc") or "").strip()
+                if not ok_utc and ok_ep > 0:
+                    ok_utc = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ok_ep))
+                if not att_utc and att_ep > 0:
+                    att_utc = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(att_ep))
+                rpo_min = round(max(0.0, (NOW - ok_ep) / 60.0), 1) if ok_ep > 0 else None
+                detail_s = str(d.get("detail") or d.get("error") or "").strip()
+                if not detail_s and d.get("stage"):
+                    detail_s = f"stage={{d.get('stage')}}"
+                sync_info = {{
+                    "found": True,
+                    "path": str(sp),
+                    "ok": ok_flag,
+                    "rc": rc_val,
+                    "cycle": int(d.get("cycle") or 0),
+                    "elapsed_sec": int(d.get("elapsed_sec") or 0),
+                    "last_attempt_epoch": att_ep,
+                    "last_attempt_utc": att_utc,
+                    "last_ok_epoch": ok_ep,
+                    "last_ok_utc": ok_utc,
+                    "rpo_min": rpo_min,
+                    "src": str(d.get("src") or ""),
+                    "dst": str(d.get("dst") or ""),
+                    "detail": _trunc(detail_s, 120),
+                    "every_min": float(_safe_float(d.get("every_min")) or 0.0),
+                    "final": bool(d.get("final", False)),
+                    "error": _trunc(d.get("error") or "", 140),
+                }}
+                break
+        except Exception as exc:
+            sync_info = {{"found": True, "path": str(sp), "ok": False, "rc": 1, "error": f"invalid json: {{exc}}"}}
+            break
+
+# 5. Optional patrol_spec.json
+spec = {{}}
+spec_candidates = []
+if CFG["spec_path"]:
+    spec_candidates.append(Path(CFG["spec_path"]))
+spec_candidates.append(REMOTE_DIR / "patrol_spec.json")
+for sp in spec_candidates:
+    if sp.is_file():
+        try:
+            loaded = json.loads(sp.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(loaded, dict):
+                spec = loaded
+                spec["_loaded_from"] = str(sp)
+                break
+        except Exception:
+            pass
+
+# 5b. Optional data_audit.json (pre-flight dataset gate record)
+data_audit = {{"found": False}}
+for ap_cand in (REMOTE_DIR / "data_audit.json", REMOTE_DIR / "logs" / "data_audit.json"):
+    if ap_cand.is_file():
+        try:
+            ao = json.loads(ap_cand.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(ao, dict):
+                ev = ao.get("evaluation") if isinstance(ao.get("evaluation"), dict) else ao
+                rep = ao.get("report") if isinstance(ao.get("report"), dict) else ao
+                data_audit = {{
+                    "found": True,
+                    "path": str(ap_cand),
+                    "verdict": str(ev.get("verdict") or "unknown").lower(),
+                    "summary": _trunc(ev.get("summary") or "", 120),
+                    "rows_checked": int(rep.get("rows_checked") or 0),
+                    "fail_count": sum(1 for f in (ev.get("findings") or []) if isinstance(f, dict) and f.get("severity") == "fail"),
+                    "warn_count": sum(1 for f in (ev.get("findings") or []) if isinstance(f, dict) and f.get("severity") == "warn"),
+                }}
+                break
+        except Exception as exc:
+            data_audit = {{"found": True, "path": str(ap_cand), "verdict": "fail", "summary": f"invalid json: {{exc}}"}}
+            break
+
+# 6. Locate & parse log file
+def _find_log():
+    if CFG["log_path"]:
+        p = Path(CFG["log_path"])
+        if not p.is_absolute():
+            p = REMOTE_DIR / p
+        return p if p.is_file() else None
+    preferred = [
+        REMOTE_DIR / "run.log",
+        REMOTE_DIR / "train.log",
+        Path("/content/run.log"),
+    ]
+    cands = [p for p in preferred if p.is_file()]
+    if not cands:
+        skip_names = {{"watch_sync.log", "sync_vm.log", "prestage.log"}}
+        for pat in ("*.log", "logs/*.log", "runs/*.log", "runs/*/*.log"):
+            for m in REMOTE_DIR.glob(pat):
+                if m.is_file() and m.name not in skip_names:
+                    cands.append(m)
+    if not cands:
+        return None
+    cands.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    return cands[0]
+
+CORE_METRICS = {{
+    "loss", "train_loss", "eval_loss", "val_loss", "grad_norm", "lr", "learning_rate",
+    "reward", "reward_mean", "reward_std", "frac_reward_zero_std", "reward_zero_std_frac",
+    "kl", "kl_div", "kl_penalty", "clipfrac", "clip_ratio", "clipped_ratio", "completions_clipped_ratio",
+    "entropy", "policy_entropy", "resp_len", "response_length", "completion_length", "mean_length", "completions_mean_length",
+    "acc", "accuracy", "eval_acc", "val_acc", "f1", "eval_f1", "em", "exact_match", "eval_em",
+    "pass_at_1", "pass@1", "eval_pass_at_1", "pass_at_k", "score", "eval_score", "val_score", "eval_reward", "val_reward",
+    "step", "global_step", "epoch",
+    "step_s", "steps_per_sec", "tok_s", "tokens_per_sec",
+}}
+for k in CFG.get("extra_metric_keys", []):
+    if k:
+        CORE_METRICS.add(str(k).lower())
+if isinstance(spec.get("metrics"), dict):
+    for k in spec["metrics"].keys():
+        CORE_METRICS.add(str(k).lower())
+
+KV_RE = re.compile(
+    r"(?<![A-Za-z0-9_])([A-Za-z][A-Za-z0-9_@./-]{{0,47}})\\s*(?:=|:)\\s*([+-]?(?:\\d+(?:\\.\\d*)?|\\.\\d+)(?:[eE][+-]?\\d+)?|nan|inf|-inf)(?![A-Za-z0-9_])",
+    re.IGNORECASE,
+)
+
+def _norm_metric_key(k):
+    k2 = k.strip().lower().strip("'\\\"")
+    if k2 in CORE_METRICS:
+        return k2
+    if "/" in k2:
+        parts = [p for p in k2.split("/") if p]
+        tail = parts[-1] if parts else k2
+        if parts and parts[0] == "rewards":
+            if tail == "mean":
+                return "reward_mean"
+            if tail == "std":
+                return "reward_std"
+        if parts and parts[0] == "completions":
+            if tail == "clipped_ratio":
+                return "clipped_ratio"
+            if tail == "mean_length":
+                return "mean_length"
+        if parts and parts[0] == "eval" and tail in ("score", "acc", "accuracy", "reward", "loss", "em", "f1"):
+            return f"eval_{{tail}}"
+        if tail in CORE_METRICS:
+            return tail
+    return k2
+
+log_info = {{"found": False, "metrics": {{}}, "errors": {{}}, "tail": []}}
+log_file = _find_log()
+if log_file is not None:
+    st = log_file.stat()
+    size = st.st_size
+    max_read = 512 * 1024
+    with log_file.open("rb") as fh:
+        if size > max_read:
+            fh.seek(size - max_read)
+        raw_txt = fh.read().decode("utf-8", errors="ignore")
+    lines = raw_txt.splitlines()
+    err_counts = {{"oom": 0, "cuda_error": 0, "traceback": 0, "killed": 0, "nonfinite_lines": 0}}
+    err_samples = []
+    series = {{}}
+    nonfinite_keys = set()
+
+    def _record_metric(k, raw_val):
+        nk = _norm_metric_key(k)
+        if nk not in CORE_METRICS:
+            return
+        if isinstance(raw_val, str):
+            low = raw_val.lower()
+            if low in ("nan", "inf", "-inf"):
+                nonfinite_keys.add(nk)
+                return
+            fv = _safe_float(raw_val)
+        elif isinstance(raw_val, (int, float)) and not isinstance(raw_val, bool):
+            fv = float(raw_val)
+        else:
+            return
+        if fv is None:
+            return
+        if _is_nonfinite(fv):
+            nonfinite_keys.add(nk)
+            return
+        series.setdefault(nk, []).append(fv)
+
+    for ln in lines:
+        low = ln.lower()
+        hit_err = False
+        if "out of memory" in low or "cuda out of memory" in low or "oom" in re.findall(r"\\boom\\b", low):
+            err_counts["oom"] += 1
+            hit_err = True
+        if "cuda error" in low or "cublas" in low and "error" in low:
+            err_counts["cuda_error"] += 1
+            hit_err = True
+        if "traceback (most recent call last)" in low:
+            err_counts["traceback"] += 1
+            hit_err = True
+        if re.search(r"\\bkilled\\b", low) and "sigkill" in low or low.strip().endswith("killed"):
+            err_counts["killed"] += 1
+            hit_err = True
+        # Parse JSON dict log line if present
+        s_ln = ln.strip()
+        if s_ln.startswith("{{") and s_ln.endswith("}}"):
+            try:
+                obj = json.loads(s_ln)
+                if isinstance(obj, dict):
+                    for k, v in obj.items():
+                        _record_metric(str(k), v)
+            except Exception:
+                pass
+        for m in KV_RE.finditer(ln):
+            k, val_s = m.group(1), m.group(2)
+            _record_metric(k, val_s)
+            if val_s.lower() in ("nan", "inf", "-inf") and _norm_metric_key(k) in CORE_METRICS:
+                err_counts["nonfinite_lines"] += 1
+                hit_err = True
+        if hit_err and len(err_samples) < 8:
+            err_samples.append(_trunc(ln, 180))
+
+    metrics_summary = {{}}
+    for k, vals in series.items():
+        if not vals:
+            continue
+        metrics_summary[k] = {{
+            "count": len(vals),
+            "first": vals[0],
+            "min": min(vals),
+            "max": max(vals),
+            "last": vals[-1],
+            "recent": vals[-6:],
+            "has_nonfinite": k in nonfinite_keys,
+        }}
+    for k in nonfinite_keys:
+        if k not in metrics_summary:
+            metrics_summary[k] = {{
+                "count": 0, "first": None, "min": None, "max": None,
+                "last": None, "recent": [], "has_nonfinite": True,
+            }}
+
+    log_info = {{
+        "found": True,
+        "path": str(log_file),
+        "size_bytes": size,
+        "age_min": round(max(0.0, (NOW - st.st_mtime) / 60.0), 1),
+        "tail": [_trunc(x, 200) for x in lines[-CFG["tail_lines"]:]],
+        "errors": err_counts,
+        "error_samples": err_samples,
+        "metrics": metrics_summary,
+    }}
+
+# 7. Discover & inspect data/result artifacts
+SKIP_DIRS = {{"tmp", "checkpoints", "wandb", "hf_cache", ".git", "__pycache__", "venvs", "node_modules"}}
+SKIP_FILES = {{"last_sync.json", "patrol_spec.json", "data_audit.json", "sync_vm_status.json", "config.json", "tokenizer.json", "tokenizer_config.json", "special_tokens_map.json", "trainer_state.json"}}
+ARTIFACT_EXTS = {{".jsonl", ".json", ".csv", ".tsv"}}
+
+globs_to_use = list(CFG["artifact_globs"] or [])
+if not globs_to_use and isinstance(spec.get("artifact_globs"), list):
+    globs_to_use = [str(g) for g in spec["artifact_globs"] if g]
+
+art_paths = []
+if globs_to_use:
+    for g in globs_to_use:
+        pat = g if os.path.isabs(g) else str(REMOTE_DIR / g)
+        for m in glob.glob(pat, recursive=True):
+            p = Path(m)
+            if p.is_file() and p.suffix.lower() in ARTIFACT_EXTS:
+                art_paths.append(p)
+else:
+    search_roots = [REMOTE_DIR]
+    for sub in ("outputs", "runs", "results", "eval", "predictions"):
+        d = REMOTE_DIR / sub
+        if d.is_dir():
+            search_roots.append(d)
+    seen_p = set()
+    for root in search_roots:
+        for dirpath, dirnames, filenames in os.walk(root):
+            rel_parts = Path(dirpath).relative_to(root).parts
+            if len(rel_parts) > 3:
+                dirnames[:] = []
+                continue
+            dirnames[:] = [dn for dn in dirnames if dn not in SKIP_DIRS and not dn.startswith("checkpoint-")]
+            for fn in filenames:
+                if fn in SKIP_FILES or fn.startswith("watch_sync") or fn.endswith(".tmp"):
+                    continue
+                p = Path(dirpath) / fn
+                if p.suffix.lower() in ARTIFACT_EXTS and str(p) not in seen_p:
+                    seen_p.add(str(p))
+                    art_paths.append(p)
+
+# Deduplicate & sort newest first, cap at 5 artifacts
+uniq_arts = []
+seen_real = set()
+for p in art_paths:
+    try:
+        rp = str(p.resolve())
+        if rp not in seen_real and p.stat().st_size > 0:
+            seen_real.add(rp)
+            uniq_arts.append(p)
+    except OSError:
+        continue
+uniq_arts.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+uniq_arts = uniq_arts[:5]
+
+PRIMARY_OUT_FIELDS = ("output", "response", "prediction", "pred", "answer", "completion", "generated_text", "text", "content", "model_output")
+
+def _is_degenerate_repeat(text):
+    s = str(text or "").strip()
+    if len(s) < 60:
+        return False
+    if re.search(r"(.)\\1{{24,}}", s):
+        return True
+    toks = s.split()
+    if len(toks) >= 24:
+        grams = [tuple(toks[i:i+4]) for i in range(len(toks) - 3)]
+        if grams and (len(set(grams)) / len(grams)) < 0.25:
+            return True
+    return False
+
+def _summarize_nums(num_map):
+    out = {{}}
+    for k, vals in list(num_map.items())[:8]:
+        if not vals:
+            continue
+        mean = sum(vals) / len(vals)
+        var = sum((x - mean) ** 2 for x in vals) / len(vals)
+        zeros = sum(1 for x in vals if x == 0.0)
+        out[k] = {{
+            "n": len(vals),
+            "mean": round(mean, 6),
+            "min": round(min(vals), 6),
+            "max": round(max(vals), 6),
+            "std": round(math.sqrt(var), 6),
+            "zero_rate": round(zeros / len(vals), 4),
+        }}
+    return out
+
+def _inspect_jsonl(p):
+    st = p.stat()
+    lines = []
+    with p.open("r", encoding="utf-8", errors="ignore") as fh:
+        for ln in fh:
+            if ln.strip():
+                lines.append(ln)
+    total = len(lines)
+    sampled = lines if total <= 2000 else (lines[:200] + lines[-500:])
+    parse_err = 0
+    nonfinite = 0
+    rows_ok = []
+    for ln in sampled:
+        try:
+            obj = json.loads(ln)
+            if isinstance(obj, dict):
+                rows_ok.append(obj)
+            else:
+                rows_ok.append({{"value": obj}})
+        except Exception:
+            parse_err += 1
+    # Determine primary output text field
+    pfield = ""
+    for cand in PRIMARY_OUT_FIELDS:
+        if any(cand in r for r in rows_ok[:20]):
+            pfield = cand
+            break
+    empty_cnt = 0
+    non_empty_texts = []
+    degen_cnt = 0
+    num_map = {{}}
+    for r in rows_ok:
+        for k, v in r.items():
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                fv = float(v)
+                if _is_nonfinite(fv):
+                    nonfinite += 1
+                else:
+                    num_map.setdefault(k, []).append(fv)
+            elif isinstance(v, bool):
+                num_map.setdefault(k, []).append(1.0 if v else 0.0)
+        if pfield:
+            val = r.get(pfield)
+            if val is None or (isinstance(val, str) and not val.strip()) or val == [] or val == {{}}:
+                empty_cnt += 1
+            else:
+                ts = str(val).strip()
+                non_empty_texts.append(ts)
+                if _is_degenerate_repeat(ts):
+                    degen_cnt += 1
+    dup_cnt = max(0, len(non_empty_texts) - len(set(non_empty_texts)))
+    avg_len = round(sum(len(x) for x in non_empty_texts) / len(non_empty_texts), 1) if non_empty_texts else 0.0
+    n_chk = len(sampled)
+    n_ok = len(rows_ok)
+    # Build paired input->output sample previews from latest rows
+    previews = []
+    INPUT_PREVIEW_FIELDS = ("prompt", "question", "input", "instruction", "query")
+    for r in rows_ok[-CFG["samples"]:]:
+        if pfield:
+            bits = []
+            for inf in INPUT_PREVIEW_FIELDS:
+                if inf in r and inf != pfield and r.get(inf):
+                    bits.append(f"{{inf}}={{_trunc(r.get(inf), 70)}}")
+                    break
+            bits.append(f"{{pfield}}={{_trunc(r.get(pfield), 120)}}")
+            for k in ("id", "idx", "score", "reward", "correct", "acc", "label", "gold", "ground_truth", "status"):
+                if k in r and k != pfield:
+                    bits.append(f"{{k}}={{_trunc(r.get(k), 40)}}")
+            previews.append(" | ".join(bits))
+        else:
+            previews.append(_trunc(json.dumps(r, ensure_ascii=False), 160))
+    return {{
+        "path": str(p),
+        "kind": "jsonl",
+        "size_bytes": st.st_size,
+        "age_min": round(max(0.0, (NOW - st.st_mtime) / 60.0), 1),
+        "total_lines": total,
+        "rows_checked": n_chk,
+        "parse_errors": parse_err,
+        "parse_error_rate": round(parse_err / n_chk, 4) if n_chk else 0.0,
+        "primary_field": pfield,
+        "empty_field_count": empty_cnt,
+        "empty_field_rate": round(empty_cnt / n_ok, 4) if (pfield and n_ok) else 0.0,
+        "duplicate_output_count": dup_cnt,
+        "duplicate_output_rate": round(dup_cnt / len(non_empty_texts), 4) if len(non_empty_texts) >= 2 else 0.0,
+        "avg_output_len": avg_len,
+        "degenerate_repeat_count": degen_cnt,
+        "degenerate_repeat_rate": round(degen_cnt / len(non_empty_texts), 4) if non_empty_texts else 0.0,
+        "nonfinite_count": nonfinite,
+        "numeric_summary": _summarize_nums(num_map),
+        "samples": previews,
+    }}
+
+def _flatten_json_nums(obj, prefix="", out=None, nonfinite_ref=None, depth=0):
+    if out is None:
+        out = {{}}
+    if nonfinite_ref is None:
+        nonfinite_ref = [0]
+    if depth > 2 or len(out) >= 25:
+        return out, nonfinite_ref[0]
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            key = f"{{prefix}}.{{k}}" if prefix else str(k)
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                fv = float(v)
+                if _is_nonfinite(fv):
+                    nonfinite_ref[0] += 1
+                else:
+                    out[key] = fv
+            elif isinstance(v, dict):
+                _flatten_json_nums(v, key, out, nonfinite_ref, depth + 1)
+    return out, nonfinite_ref[0]
+
+def _inspect_json(p):
+    st = p.stat()
+    try:
+        raw = p.read_text(encoding="utf-8", errors="ignore")
+        obj = json.loads(raw)
+    except Exception as exc:
+        return {{
+            "path": str(p),
+            "kind": "json",
+            "size_bytes": st.st_size,
+            "age_min": round(max(0.0, (NOW - st.st_mtime) / 60.0), 1),
+            "parse_errors": 1,
+            "parse_error_rate": 1.0,
+            "error": _trunc(str(exc), 120),
+            "metrics": {{}},
+            "nonfinite_count": 0,
+            "samples": [],
+        }}
+    nums, nf = _flatten_json_nums(obj)
+    all_zero = bool(nums) and len(nums) >= 2 and all(v == 0.0 for v in nums.values())
+    return {{
+        "path": str(p),
+        "kind": "json",
+        "size_bytes": st.st_size,
+        "age_min": round(max(0.0, (NOW - st.st_mtime) / 60.0), 1),
+        "parse_errors": 0,
+        "parse_error_rate": 0.0,
+        "metrics": nums,
+        "all_zero_metrics": all_zero,
+        "nonfinite_count": nf,
+        "samples": [_trunc(json.dumps(obj, ensure_ascii=False), 160)] if CFG["samples"] > 0 else [],
+    }}
+
+def _inspect_csv(p):
+    st = p.stat()
+    delim = "\\t" if p.suffix.lower() == ".tsv" else ","
+    rows = []
+    parse_err = 0
+    try:
+        with p.open("r", encoding="utf-8", errors="ignore", newline="") as fh:
+            reader = csv.DictReader(fh, delimiter=delim)
+            for row in reader:
+                if None in row:
+                    parse_err += 1
+                rows.append(row)
+    except Exception as exc:
+        return {{
+            "path": str(p),
+            "kind": "csv",
+            "size_bytes": st.st_size,
+            "age_min": round(max(0.0, (NOW - st.st_mtime) / 60.0), 1),
+            "rows_checked": 0,
+            "parse_errors": 1,
+            "parse_error_rate": 1.0,
+            "error": _trunc(str(exc), 120),
+            "samples": [],
+        }}
+    total = len(rows)
+    sampled = rows[-500:]
+    num_map = {{}}
+    nonfinite = 0
+    empty_cells = 0
+    total_cells = 0
+    for r in sampled:
+        for k, v in r.items():
+            if k is None:
+                continue
+            total_cells += 1
+            s = str(v or "").strip()
+            if not s:
+                empty_cells += 1
+                continue
+            fv = _safe_float(s)
+            if fv is not None:
+                if _is_nonfinite(fv):
+                    nonfinite += 1
+                else:
+                    num_map.setdefault(k, []).append(fv)
+    previews = [_trunc(json.dumps(r, ensure_ascii=False), 160) for r in sampled[-CFG["samples"]:]]
+    return {{
+        "path": str(p),
+        "kind": "csv",
+        "size_bytes": st.st_size,
+        "age_min": round(max(0.0, (NOW - st.st_mtime) / 60.0), 1),
+        "total_lines": total,
+        "rows_checked": len(sampled),
+        "parse_errors": parse_err,
+        "parse_error_rate": round(parse_err / len(sampled), 4) if sampled else 0.0,
+        "empty_cell_rate": round(empty_cells / total_cells, 4) if total_cells else 0.0,
+        "nonfinite_count": nonfinite,
+        "numeric_summary": _summarize_nums(num_map),
+        "samples": previews,
+    }}
+
+artifacts = []
+for ap in uniq_arts:
+    try:
+        ext = ap.suffix.lower()
+        if ext == ".jsonl":
+            artifacts.append(_inspect_jsonl(ap))
+        elif ext == ".json":
+            artifacts.append(_inspect_json(ap))
+        else:
+            artifacts.append(_inspect_csv(ap))
+    except Exception as exc:
+        artifacts.append({{"path": str(ap), "kind": "error", "error": _trunc(str(exc), 120)}})
+
+report = {{
+    "utc_time": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    "now_epoch": NOW,
+    "remote_dir": str(REMOTE_DIR),
+    "gpus": gpus,
+    "procs": procs,
+    "disk": disk,
+    "sync": sync_info,
+    "spec": spec,
+    "data_audit": data_audit,
+    "log": log_info,
+    "artifacts": artifacts,
+}}
+print(CFG["marker"] + json.dumps(report, ensure_ascii=False))
+"""
+
+
+def _extract_metric_lookup(report: dict[str, Any]) -> tuple[dict[str, float], int | None]:
+    """Collect latest scalar metric values from logs and inspected artifacts, plus current step if known."""
+    vals: dict[str, float] = {}
+    log = report.get("log") if isinstance(report.get("log"), dict) else {}
+    log_metrics = log.get("metrics") if isinstance(log.get("metrics"), dict) else {}
+    for k, info in log_metrics.items():
+        if isinstance(info, dict) and info.get("last") is not None:
+            try:
+                vals[str(k).lower()] = float(info["last"])
+            except (TypeError, ValueError):
+                pass
+    for art in report.get("artifacts") or []:
+        if not isinstance(art, dict):
+            continue
+        if art.get("kind") == "json" and isinstance(art.get("metrics"), dict):
+            for k, v in art["metrics"].items():
+                try:
+                    fv = float(v)
+                    lk = str(k).lower()
+                    vals.setdefault(lk, fv)
+                    if "." in lk:
+                        vals.setdefault(lk.split(".")[-1], fv)
+                except (TypeError, ValueError):
+                    pass
+        ns = art.get("numeric_summary")
+        if isinstance(ns, dict):
+            for k, info in ns.items():
+                if isinstance(info, dict) and info.get("mean") is not None:
+                    try:
+                        vals.setdefault(str(k).lower(), float(info["mean"]))
+                    except (TypeError, ValueError):
+                        pass
+    step: int | None = None
+    for sk in ("global_step", "step"):
+        if sk in vals:
+            step = int(vals[sk])
+            break
+    return vals, step
+
+
+def evaluate_inspect_report(
+    report: dict[str, Any],
+    spec_override: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Evaluate a raw inspect probe report into health=(ok|warn|abort), findings, and decision."""
+    spec: dict[str, Any] = {}
+    if isinstance(report.get("spec"), dict):
+        spec.update(report["spec"])
+    if isinstance(spec_override, dict):
+        spec.update(spec_override)
+
+    findings: list[dict[str, str]] = []
+    gated_pending: list[str] = []
+
+    def add(severity: str, category: str, code: str, message: str) -> None:
+        findings.append(
+            {
+                "severity": severity,
+                "category": category,
+                "code": code,
+                "message": message,
+            }
+        )
+
+    gpus = report.get("gpus") or []
+    gpu_util = 0.0
+    vram_pct = 0.0
+    if gpus and isinstance(gpus[0], dict):
+        g0 = gpus[0]
+        gpu_util = float(g0.get("util_pct") or 0.0)
+        v_used = float(g0.get("vram_used_mib") or 0.0)
+        v_tot = float(g0.get("vram_total_mib") or 0.0)
+        if v_tot > 0:
+            vram_pct = v_used / v_tot * 100.0
+
+    # 1. Log & training/RL metric anomalies
+    log = report.get("log") if isinstance(report.get("log"), dict) else {}
+    log_metrics = log.get("metrics") if isinstance(log.get("metrics"), dict) else {}
+    errs = log.get("errors") if isinstance(log.get("errors"), dict) else {}
+    log_age = float(log.get("age_min") or 0.0) if log.get("found") else 0.0
+
+    nonfinite_keys = [k for k, info in log_metrics.items() if isinstance(info, dict) and info.get("has_nonfinite")]
+    if nonfinite_keys or int(errs.get("nonfinite_lines") or 0) > 0:
+        keys_s = ",".join(sorted(nonfinite_keys)[:4]) or "log"
+        add("abort", "metric", "nonfinite_metric", f"NaN/Inf detected in {keys_s}")
+
+    hard_err_cnt = int(errs.get("oom") or 0) + int(errs.get("cuda_error") or 0) + int(errs.get("traceback") or 0)
+    if hard_err_cnt > 0:
+        if gpu_util < 5.0 and log_age >= 3.0:
+            add("abort", "runtime", "crashed_runtime", f"Runtime error/OOM/Traceback in log & GPU idle ({log_age:.0f}m stale)")
+        else:
+            add("warn", "runtime", "log_errors", f"Detected {hard_err_cnt} OOM/CUDA/Traceback line(s) in log tail")
+
+    for lk in ("loss", "train_loss"):
+        info = log_metrics.get(lk)
+        if not isinstance(info, dict):
+            continue
+        rec = [float(x) for x in (info.get("recent") or []) if isinstance(x, (int, float))]
+        cnt = int(info.get("count") or 0)
+        first = info.get("first")
+        last = info.get("last")
+        if cnt >= 8 and len(rec) >= 5 and len(set(round(x, 6) for x in rec[-5:])) == 1:
+            add("warn", "metric", "loss_flatline", f"{lk} flatlined at {rec[-1]:.4g} over last 5 steps")
+        elif cnt >= 5 and isinstance(first, (int, float)) and isinstance(last, (int, float)) and first > 0 and last > max(2.0, first * 2.0):
+            add("warn", "metric", "loss_diverging", f"{lk} diverged {first:.3g} -> {last:.3g}")
+
+    gn = log_metrics.get("grad_norm")
+    if isinstance(gn, dict):
+        rec = [float(x) for x in (gn.get("recent") or []) if isinstance(x, (int, float))]
+        if len(rec) >= 5 and all(abs(x) < 1e-12 for x in rec[-5:]):
+            add("warn", "metric", "zero_grad_norm", "grad_norm=0 across last 5 logged steps")
+        elif rec and rec[-1] > 100.0:
+            add("warn", "metric", "exploding_grad_norm", f"grad_norm exploded to {rec[-1]:.1f}")
+
+    rstd = log_metrics.get("reward_std")
+    if isinstance(rstd, dict):
+        rec = [float(x) for x in (rstd.get("recent") or []) if isinstance(x, (int, float))]
+        if len(rec) >= 5 and all(abs(x) < 1e-9 for x in rec[-5:]):
+            add("abort", "metric", "rl_zero_reward_std", "RL reward_std=0 for 5 consecutive steps (collapsed advantage)")
+
+    kl = log_metrics.get("kl") or log_metrics.get("kl_div")
+    if isinstance(kl, dict) and isinstance(kl.get("last"), (int, float)):
+        kl_last = float(kl["last"])
+        if kl_last > 5.0:
+            add("abort", "metric", "rl_kl_exploded", f"RL KL diverged to {kl_last:.2f}")
+        elif kl_last > 1.0:
+            add("warn", "metric", "rl_kl_high", f"RL KL elevated at {kl_last:.2f}")
+
+    # Additional GRPO/RL silent collapse detectors (rlprobe / Axolotl heuristics)
+    fz = log_metrics.get("frac_reward_zero_std") or log_metrics.get("reward_zero_std_frac")
+    if isinstance(fz, dict):
+        rec = [float(x) for x in (fz.get("recent") or []) if isinstance(x, (int, float))]
+        if len(rec) >= 3 and all(x >= 0.98 for x in rec[-3:]):
+            add("abort", "metric", "rl_all_zero_std", f"frac_reward_zero_std={rec[-1]:.2f} for 3+ steps (all groups skipped)")
+        elif rec and rec[-1] >= 0.85:
+            add("warn", "metric", "rl_high_zero_std", f"frac_reward_zero_std elevated at {rec[-1]:.2f}")
+
+    cr = log_metrics.get("clipped_ratio") or log_metrics.get("completions_clipped_ratio")
+    if isinstance(cr, dict) and isinstance(cr.get("last"), (int, float)):
+        cr_last = float(cr["last"])
+        if cr_last >= 0.85:
+            add("abort", "metric", "rl_truncation_saturation", f"completions clipped_ratio={cr_last * 100:.0f}% (max_len saturation)")
+        elif cr_last >= 0.50:
+            add("warn", "metric", "rl_high_truncation", f"completions clipped_ratio={cr_last * 100:.0f}%")
+
+    ent = log_metrics.get("entropy") or log_metrics.get("policy_entropy")
+    if isinstance(ent, dict) and int(ent.get("count") or 0) >= 5 and isinstance(ent.get("last"), (int, float)):
+        ent_last = float(ent["last"])
+        if ent_last < 0.01:
+            add("warn", "metric", "rl_entropy_collapse", f"policy entropy collapsed to {ent_last:.4g}")
+
+    for rk in ("reward_mean", "reward"):
+        rinfo = log_metrics.get(rk)
+        if not isinstance(rinfo, dict):
+            continue
+        rcnt = int(rinfo.get("count") or 0)
+        rrec = [float(x) for x in (rinfo.get("recent") or []) if isinstance(x, (int, float))]
+        rmax = rinfo.get("max")
+        if rcnt >= 15 and len(rrec) >= 6 and all(abs(x) < 1e-9 for x in rrec[-6:]) and isinstance(rmax, (int, float)) and abs(rmax) < 1e-9:
+            add("abort", "metric", "rl_reward_always_zero", f"{rk}=0 across all {rcnt} steps (broken verifier or dropped dataset column)")
+            break
+
+    # Mid-run overfitting check: eval_loss rising monotonically while train loss fell
+    evl = log_metrics.get("eval_loss") or log_metrics.get("val_loss")
+    trl = log_metrics.get("loss") or log_metrics.get("train_loss")
+    if isinstance(evl, dict) and int(evl.get("count") or 0) >= 4:
+        erec = [float(x) for x in (evl.get("recent") or []) if isinstance(x, (int, float))]
+        if len(erec) >= 3 and erec[-3] < erec[-2] < erec[-1]:
+            train_down = (
+                isinstance(trl, dict)
+                and isinstance(trl.get("first"), (int, float))
+                and isinstance(trl.get("last"), (int, float))
+                and float(trl["last"]) < float(trl["first"])
+            )
+            if train_down:
+                add("warn", "metric", "eval_loss_rising", f"eval_loss rising ({erec[-3]:.3g}->{erec[-2]:.3g}->{erec[-1]:.3g}) while train loss fell")
+
+    # Pre-flight data_audit.json gate (if present in remote_dir)
+    da = report.get("data_audit") if isinstance(report.get("data_audit"), dict) else {}
+    if da.get("found") and str(da.get("verdict") or "").lower() == "fail":
+        add("abort", "data", "data_audit_failed", f"pre-flight data_audit.json FAILED: {da.get('summary') or 'see data_audit.json'}")
+
+    if log.get("found") and log_age > 15.0 and gpu_util < 5.0:
+        add("warn", "runtime", "log_stalled", f"Log stale {log_age:.0f}m with GPU idle ({gpu_util:.0f}%)")
+
+    # 2. Artifact & data-quality anomalies
+    min_rows = int(spec.get("min_rows") or 10)
+    parse_abort_thr = float(spec.get("max_parse_error_rate") or 0.25)
+    empty_abort_thr = float(spec.get("max_empty_rate") or 0.30)
+    dup_abort_thr = float(spec.get("max_duplicate_rate") or 0.60)
+
+    for art in report.get("artifacts") or []:
+        if not isinstance(art, dict):
+            continue
+        aname = Path(str(art.get("path") or "?")).name
+        kind = str(art.get("kind") or "")
+        rows_chk = int(art.get("rows_checked") or 0)
+        perr_rate = float(art.get("parse_error_rate") or 0.0)
+        nf_cnt = int(art.get("nonfinite_count") or 0)
+
+        if nf_cnt > 0:
+            add("abort", "data", "artifact_nonfinite", f"{aname}: {nf_cnt} NaN/Inf value(s) in output")
+
+        if kind == "json":
+            if int(art.get("parse_errors") or 0) > 0:
+                add("abort", "data", "json_corrupt", f"{aname}: corrupt/unparseable JSON")
+            elif art.get("all_zero_metrics"):
+                add("warn", "data", "all_zero_metrics", f"{aname}: all numeric metrics are 0.0")
+            continue
+
+        if rows_chk >= 5 and perr_rate >= parse_abort_thr:
+            add("abort", "data", "high_parse_error", f"{aname}: parse_err={perr_rate * 100:.0f}% ({art.get('parse_errors')}/{rows_chk})")
+        elif rows_chk >= 5 and perr_rate > 0.05:
+            add("warn", "data", "parse_error", f"{aname}: parse_err={perr_rate * 100:.1f}%")
+
+        if kind == "jsonl" and art.get("primary_field") and rows_chk >= min_rows:
+            emp_rate = float(art.get("empty_field_rate") or 0.0)
+            dup_rate = float(art.get("duplicate_output_rate") or 0.0)
+            deg_rate = float(art.get("degenerate_repeat_rate") or 0.0)
+            avg_len = float(art.get("avg_output_len") or 0.0)
+            pf = str(art.get("primary_field"))
+
+            if emp_rate >= empty_abort_thr:
+                add("abort", "data", "empty_outputs", f"{aname}: {pf} empty={emp_rate * 100:.0f}% (n={rows_chk})")
+            elif emp_rate > 0.10:
+                add("warn", "data", "some_empty_outputs", f"{aname}: {pf} empty={emp_rate * 100:.0f}%")
+
+            if avg_len >= 12.0:
+                if dup_rate >= dup_abort_thr:
+                    add("abort", "data", "duplicate_collapse", f"{aname}: {pf} dup={dup_rate * 100:.0f}% (collapsed outputs)")
+                elif dup_rate > 0.30:
+                    add("warn", "data", "duplicate_outputs", f"{aname}: {pf} dup={dup_rate * 100:.0f}%")
+
+            if deg_rate >= 0.30:
+                add("abort", "data", "degenerate_repeat", f"{aname}: {pf} degenerate loops={deg_rate * 100:.0f}%")
+            elif deg_rate > 0.10:
+                add("warn", "data", "some_degenerate_repeat", f"{aname}: {pf} degenerate loops={deg_rate * 100:.0f}%")
+
+    # 3. Spec-driven metric gates (early-stop / futility against baseline)
+    metric_vals, cur_step = _extract_metric_lookup(report)
+    spec_metrics = spec.get("metrics") if isinstance(spec.get("metrics"), dict) else {}
+    for mname, rule in spec_metrics.items():
+        if not isinstance(rule, dict):
+            continue
+        key = str(mname).lower()
+        if key not in metric_vals:
+            gated_pending.append(f"{mname}:missing")
+            continue
+        min_step = rule.get("min_step")
+        if min_step is not None and cur_step is not None and cur_step < int(min_step):
+            gated_pending.append(f"{mname}:step {cur_step}<{int(min_step)}")
+            continue
+        val = metric_vals[key]
+        if rule.get("abort_below") is not None and val < float(rule["abort_below"]):
+            add("abort", "spec", "spec_abort_below", f"{mname}={val:.4g} < abort_below {float(rule['abort_below']):.4g}")
+        elif rule.get("abort_above") is not None and val > float(rule["abort_above"]):
+            add("abort", "spec", "spec_abort_above", f"{mname}={val:.4g} > abort_above {float(rule['abort_above']):.4g}")
+        elif rule.get("warn_below") is not None and val < float(rule["warn_below"]):
+            add("warn", "spec", "spec_warn_below", f"{mname}={val:.4g} < warn_below {float(rule['warn_below']):.4g}")
+        elif rule.get("warn_above") is not None and val > float(rule["warn_above"]):
+            add("warn", "spec", "spec_warn_above", f"{mname}={val:.4g} > warn_above {float(rule['warn_above']):.4g}")
+
+    req_eval_step = spec.get("require_eval_by_step")
+    if req_eval_step is not None and cur_step is not None and cur_step >= int(req_eval_step):
+        eval_keys = [
+            k for k in metric_vals
+            if k.startswith(("eval_", "val_")) or k in ("acc", "accuracy", "f1", "em", "exact_match", "pass_at_1", "pass@1")
+        ]
+        if not eval_keys:
+            add("warn", "spec", "missing_midrun_eval", f"step={cur_step} >= require_eval_by_step({int(req_eval_step)}) with no eval metric logged")
+
+    # 4. Off-machine RPO & disk hygiene
+    sync_info = report.get("sync") if isinstance(report.get("sync"), dict) else {}
+    if sync_info.get("found"):
+        if not sync_info.get("ok"):
+            add("warn", "sync", "sync_failed", f"watch-sync failed: {sync_info.get('error') or 'ok=false'}")
+        elif sync_info.get("rpo_min") is not None and float(sync_info["rpo_min"]) > 20.0:
+            add("warn", "sync", "sync_stale", f"off-machine RPO={float(sync_info['rpo_min']):.0f}m > 20m")
+
+    disk = report.get("disk") if isinstance(report.get("disk"), dict) else {}
+    if disk.get("free_gb") is not None and float(disk["free_gb"]) < 10.0:
+        add("warn", "runtime", "low_disk", f"/content free disk {float(disk['free_gb']):.1f} GiB < 10 GiB")
+
+    # Derive overall health & recommended action
+    aborts = [f for f in findings if f["severity"] == "abort"]
+    warns = [f for f in findings if f["severity"] == "warn"]
+
+    if aborts:
+        health = "abort"
+        cats = {f["category"] for f in aborts}
+        if "spec" in cats and "data" not in cats and "runtime" not in cats:
+            rec = "EARLY_STOP_YIELD"
+        else:
+            rec = "FIX_DATA_OR_CODE"
+    elif warns:
+        health = "warn"
+        cats = {f["category"] for f in warns}
+        if "data" in cats or "metric" in cats:
+            rec = "STOP_OR_ESCALATE"
+        elif "runtime" in cats and gpus and vram_pct < 65.0 and gpu_util > 5.0:
+            rec = "HOT_TUNE_RESUME"
+        else:
+            rec = "KEEP"
+    else:
+        health = "ok"
+        if gpus and gpu_util > 5.0 and vram_pct > 0 and vram_pct < 65.0:
+            rec = "HOT_TUNE_RESUME"
+        else:
+            rec = "KEEP"
+
+    top_msgs = [f["message"] for f in (aborts + warns)[:2]]
+    summary = "; ".join(top_msgs) if top_msgs else "metrics & outputs healthy"
+    if len(summary) > 120:
+        summary = summary[:119] + "…"
+
+    return {
+        "health": health,
+        "recommended_decision": rec,
+        "findings": findings,
+        "gated_pending": gated_pending,
+        "summary": summary,
+        "current_step": cur_step,
+        "latest_metrics": metric_vals,
+    }
+
+
+def format_inspect_report(
+    report: dict[str, Any],
+    evaluation: dict[str, Any],
+    *,
+    session: str,
+    task_id: str = "",
+) -> str:
+    """Format a compact human/agent-readable patrol report."""
+    health = str(evaluation.get("health") or "ok").upper()
+    rec = str(evaluation.get("recommended_decision") or "KEEP")
+    lines = [f"=== COLAB-SYNC INSPECT [{session}] | HEALTH: {health} | REC: {rec} ==="]
+
+    gpus = report.get("gpus") or []
+    if gpus:
+        g0 = gpus[0]
+        v_u = (g0.get("vram_used_mib") or 0) / 1024.0
+        v_t = (g0.get("vram_total_mib") or 0) / 1024.0
+        lines.append(
+            f"GPU: {g0.get('name', '?')} | util={g0.get('util_pct', '?')}% "
+            f"VRAM={v_u:.1f}/{v_t:.1f} GiB | P={g0.get('power_w', '?')}W T={g0.get('temp_c', '?')}C"
+        )
+    disk = report.get("disk") or {}
+    sync_i = report.get("sync") or {}
+    rpo_s = (
+        f"ok={sync_i.get('ok')} rpo={sync_i.get('rpo_min')}m"
+        if sync_i.get("found")
+        else "NO_WATCH_SYNC"
+    )
+    disk_s = f"{disk.get('free_gb', '?')} GiB free ({disk.get('used_pct', '?')}% used)" if disk else "?"
+    lines.append(f"Disk: {disk_s} | Sync: {rpo_s} | Dir: {report.get('remote_dir', '?')}")
+    da = report.get("data_audit") or {}
+    if da.get("found"):
+        lines.append(
+            f"DataAudit: {str(da.get('verdict') or '?').upper()} "
+            f"(rows={da.get('rows_checked', 0)}, fail={da.get('fail_count', 0)}, warn={da.get('warn_count', 0)})"
+            + (f" | {da.get('summary')}" if da.get("summary") else "")
+        )
+
+    log = report.get("log") or {}
+    if log.get("found"):
+        lines.append(
+            f"Log: {log.get('path')} ({log.get('size_bytes', 0)} B, age={log.get('age_min', '?')}m) "
+            f"| errors={log.get('errors', {})}"
+        )
+        lmetrics = log.get("metrics") or {}
+        if lmetrics:
+            mbits = []
+            for k in sorted(lmetrics.keys())[:10]:
+                m = lmetrics[k]
+                nf = " [NaN!]" if m.get("has_nonfinite") else ""
+                if m.get("first") is not None and m.get("last") is not None:
+                    mbits.append(f"{k}={m['first']:.4g}->{m['last']:.4g}(n={m['count']}){nf}")
+                else:
+                    mbits.append(f"{k}=?{nf}")
+            lines.append("Metrics: " + " | ".join(mbits))
+    else:
+        lines.append("Log: (not found)")
+
+    arts = report.get("artifacts") or []
+    if arts:
+        lines.append("--- ARTIFACTS & DATA SANITY ---")
+        for a in arts:
+            aname = Path(str(a.get("path") or "?")).name
+            kind = a.get("kind", "?")
+            if kind == "jsonl":
+                pf = a.get("primary_field") or "-"
+                lines.append(
+                    f"  {aname} [jsonl, lines={a.get('total_lines', 0)}, age={a.get('age_min', '?')}m] "
+                    f"parse_err={a.get('parse_error_rate', 0)*100:.1f}% "
+                    f"empty({pf})={a.get('empty_field_rate', 0)*100:.1f}% "
+                    f"dup={a.get('duplicate_output_rate', 0)*100:.1f}% "
+                    f"loop={a.get('degenerate_repeat_rate', 0)*100:.1f}%"
+                )
+                ns = a.get("numeric_summary") or {}
+                if ns:
+                    nb = [f"{k}={v['mean']:.4g}(±{v['std']:.3g},0s={v['zero_rate']*100:.0f}%)" for k, v in list(ns.items())[:5]]
+                    lines.append("    nums: " + " | ".join(nb))
+            elif kind == "json":
+                ms = a.get("metrics") or {}
+                mb = [f"{k}={v:.4g}" for k, v in list(ms.items())[:6]]
+                lines.append(
+                    f"  {aname} [json, age={a.get('age_min', '?')}m] "
+                    f"parse_err={a.get('parse_errors', 0)} | {', '.join(mb) if mb else '(no numeric keys)'}"
+                )
+            elif kind == "csv":
+                lines.append(
+                    f"  {aname} [csv, lines={a.get('total_lines', 0)}, age={a.get('age_min', '?')}m] "
+                    f"parse_err={a.get('parse_error_rate', 0)*100:.1f}% empty_cells={a.get('empty_cell_rate', 0)*100:.1f}%"
+                )
+            for idx, sm in enumerate((a.get("samples") or [])[:3], 1):
+                lines.append(f"    sample[{idx}]: {sm}")
+    else:
+        lines.append("Artifacts: (none discovered under remote_dir)")
+
+    findings = evaluation.get("findings") or []
+    if findings:
+        lines.append("--- FINDINGS ---")
+        for f in findings:
+            lines.append(f"  [{f['severity'].upper()}/{f['category']}] {f['message']}")
+    else:
+        lines.append("Findings: (none — outputs & metrics look healthy)")
+
+    if evaluation.get("gated_pending"):
+        lines.append("Spec gates pending: " + ", ".join(evaluation["gated_pending"]))
+
+    tgt_task = task_id or session
+    note_q = shlex.quote(str(evaluation.get("summary") or ""))
+    lines.append(
+        f"Board update: colab-board progress {tgt_task} --health {evaluation['health']} --health-note {note_q}"
+    )
+    return "\n".join(lines)
+
+
+def _resolve_task_for_session(sess: str) -> str:
+    """Best-effort lookup of active task_id matching `sess` in board.json."""
+    try:
+        with cb.locked_board(write=False) as st:
+            for tid, rec in (st.get("active") or {}).items():
+                if isinstance(rec, dict) and rec.get("session") == sess:
+                    return str(tid)
+    except Exception:
+        pass
+    return ""
+
+
+def _sync_patch_from_inspect(sync_info: dict[str, Any]) -> dict[str, Any] | None:
+    """Convert `report['sync']` from `colab-sync inspect` into a `sync_status.json` patch."""
+    if not isinstance(sync_info, dict) or not sync_info.get("found"):
+        return None
+    ok_flag = bool(sync_info.get("ok"))
+    rc_val = int(sync_info.get("rc") if sync_info.get("rc") is not None else (0 if ok_flag else 1))
+    ok_at = float(sync_info.get("last_ok_epoch") or 0.0)
+    att_at = float(sync_info.get("last_attempt_epoch") or 0.0) or ok_at
+    if ok_flag:
+        st_name = "ok"
+    elif rc_val == 0 and ok_at <= 0:
+        st_name = "wait_src"
+    else:
+        st_name = "err"
+    ok_utc = str(sync_info.get("last_ok_utc") or "").strip()
+    if not ok_utc and ok_at > 0:
+        ok_utc = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ok_at))
+    att_utc = str(sync_info.get("last_attempt_utc") or "").strip()
+    if not att_utc and att_at > 0:
+        att_utc = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(att_at))
+    return {
+        "status": st_name,
+        "rc": rc_val,
+        "cycle": int(sync_info.get("cycle") or 0),
+        "elapsed_sec": int(sync_info.get("elapsed_sec") or 0),
+        "last_attempt_at": att_at,
+        "last_attempt_utc": att_utc,
+        "last_ok_at": ok_at,
+        "last_ok_utc": ok_utc,
+        "src": str(sync_info.get("src") or ""),
+        "dst": str(sync_info.get("dst") or ""),
+        "detail": str(sync_info.get("detail") or sync_info.get("error") or "")[:120],
+        "status_path": str(sync_info.get("path") or ""),
+        "every_min": float(sync_info.get("every_min") or 0.0),
+        "final": bool(sync_info.get("final", False)),
+    }
+
+
+def cmd_inspect(args: argparse.Namespace) -> int:
+    sess = args.session
+    acct = _resolve_sess_acct(sess, account=getattr(args, "account", ""))
+    _check_session_owner(sess, allow_team=getattr(args, "allow_team", False), account=acct)
+
+    task_id = getattr(args, "task", "") or _resolve_task_for_session(sess)
+    remote_dir = args.remote_dir
+    if not remote_dir:
+        remote_dir = f"/content/{task_id}" if task_id else f"/content/{sess}"
+
+    local_spec: dict[str, Any] | None = None
+    if getattr(args, "local_spec", None):
+        lp = Path(args.local_spec).expanduser()
+        if not lp.is_file():
+            print(f"ERROR: --local-spec file not found: {lp}", file=sys.stderr)
+            return 2
+        try:
+            loaded = json.loads(lp.read_text(encoding="utf-8"))
+            if not isinstance(loaded, dict):
+                raise ValueError("spec must be a JSON object")
+            local_spec = loaded
+        except Exception as exc:
+            print(f"ERROR: invalid --local-spec JSON: {exc}", file=sys.stderr)
+            return 2
+
+    extra_keys = list((local_spec.get("metrics") or {}).keys()) if isinstance(local_spec, dict) and isinstance(local_spec.get("metrics"), dict) else []
+    script = _build_inspect_probe_script(
+        remote_dir=remote_dir,
+        log_path=args.log or "",
+        artifact_globs=list(args.artifact or []),
+        spec_path=args.spec or "",
+        samples=args.samples,
+        tail_lines=args.tail_lines,
+        extra_metric_keys=extra_keys,
+    )
+    r = _ssh_run_with_429_retry(
+        sess,
+        "python3 -",
+        account=acct,
+        input_bytes=script.encode("utf-8"),
+        timeout=args.timeout,
+        retry_delay=args.retry_delay,
+    )
+    out = r.stdout.decode("utf-8", errors="ignore") if isinstance(r.stdout, bytes) else (r.stdout or "")
+    err = r.stderr.decode("utf-8", errors="ignore") if isinstance(r.stderr, bytes) else (r.stderr or "")
+    if r.returncode != 0:
+        print(f"ERROR: inspect SSH failed on {sess} (rc={r.returncode}): {err.strip() or out.strip()}", file=sys.stderr)
+        return r.returncode or 1
+
+    raw_json = ""
+    for ln in reversed(out.splitlines()):
+        if INSPECT_JSON_MARKER in ln:
+            raw_json = ln.split(INSPECT_JSON_MARKER, 1)[1].strip()
+            break
+    if not raw_json:
+        print(f"ERROR: inspect probe returned no payload on {sess}. stdout={out[-300:]!r}", file=sys.stderr)
+        return 1
+
+    report = json.loads(raw_json)
+    evaluation = evaluate_inspect_report(report, spec_override=local_spec)
+
+    # Always refresh local sync_status.json cache when inspect reads a live last_sync.json
+    try:
+        spatch = _sync_patch_from_inspect(report.get("sync") or {})
+        if spatch:
+            cb.upsert_sync_entry(
+                session=sess,
+                task_id=task_id,
+                endpoint=cb.lookup_local_endpoint(sess, account=acct),
+                account=acct,
+                alive=True,
+                sync_patch=spatch,
+            )
+    except Exception:
+        pass
+
+    if getattr(args, "update_board", False):
+        target_tid = task_id or sess
+        cb.update_task_health(
+            target_tid,
+            health=evaluation["health"],
+            health_note=evaluation["summary"],
+            session=sess,
+        )
+
+    payload_out = {"session": sess, "task": task_id, "report": report, "evaluation": evaluation}
+    save_rep = (getattr(args, "save_report", "") or "").strip()
+    if save_rep:
+        sp_out = Path(save_rep).expanduser().resolve()
+        sp_out.parent.mkdir(parents=True, exist_ok=True)
+        sp_out.write_text(json.dumps(payload_out, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    if args.json:
+        print(json.dumps(payload_out, ensure_ascii=False, indent=2))
+    else:
+        print(format_inspect_report(report, evaluation, session=sess, task_id=task_id))
+    return 0
+
+
+DATA_AUDIT_JSON_MARKER = "DATA_AUDIT_JSON:"
+
+
+def _build_data_audit_script(cfg: dict[str, Any]) -> str:
+    """Build a self-contained Python dataset & contract audit probe (local or remote VM)."""
+    cfg_json = json.dumps(cfg, ensure_ascii=False)
+    template = r'''import collections, csv, datetime, hashlib, json, math, os, re, sys
+from pathlib import Path
+
+CFG = json.loads(__CFG_JSON__)
+MAX_ROWS = int(CFG.get("max_rows", 5000))
+SAMPLES_N = max(0, min(10, int(CFG.get("samples", 3))))
+SUPPORTED_EXTS = {".jsonl", ".json", ".csv", ".tsv", ".parquet"}
+
+PROMPT_CANDS = ("prompt", "question", "instruction", "input", "query", "problem", "context", "text")
+TARGET_CANDS = ("completion", "response", "output", "answer", "target", "chosen", "solution")
+LABEL_CANDS = ("label", "gold", "ground_truth", "ground_truth_answer", "target_label", "class", "answer")
+MSG_CANDS = ("messages", "conversations", "dialogue")
+
+def _trunc(s, n=180):
+    s = re.sub(r"\s+", " ", str(s or "")).strip()
+    return s if len(s) <= n else (s[: n - 1] + "…")
+
+def _norm_text(s):
+    return re.sub(r"\s+", " ", str(s or "")).strip().lower()
+
+def _is_nonfinite(v):
+    return isinstance(v, float) and (math.isnan(v) or math.isinf(v))
+
+def _is_degenerate_repeat(text):
+    s = str(text or "").strip()
+    if len(s) < 60:
+        return False
+    if re.search(r"(.)\1{24,}", s):
+        return True
+    toks = s.split()
+    if len(toks) >= 24:
+        grams = [tuple(toks[i:i+4]) for i in range(len(toks) - 3)]
+        if grams and (len(set(grams)) / len(grams)) < 0.25:
+            return True
+    return False
+
+def _pctile(vals, p):
+    if not vals:
+        return 0
+    s = sorted(vals)
+    idx = min(len(s) - 1, max(0, int(round((p / 100.0) * (len(s) - 1)))))
+    return s[idx]
+
+def _len_summary(vals):
+    if not vals:
+        return {"count": 0, "min": 0, "p50": 0, "p95": 0, "p99": 0, "max": 0}
+    return {
+        "count": len(vals),
+        "min": min(vals),
+        "p50": _pctile(vals, 50),
+        "p95": _pctile(vals, 95),
+        "p99": _pctile(vals, 99),
+        "max": max(vals),
+    }
+
+def _resolve_files(path_str):
+    p = Path(path_str).expanduser()
+    if p.is_file():
+        return [p]
+    if p.is_dir():
+        found = []
+        for sub in sorted(p.rglob("*")):
+            if sub.is_file() and sub.suffix.lower() in SUPPORTED_EXTS and not sub.name.startswith("."):
+                found.append(sub)
+        return found
+    return []
+
+def _load_records(path_str, max_rows):
+    files = _resolve_files(path_str)
+    if not files:
+        return [], 0, 0, [f"path not found or no supported files: {path_str}"], []
+    rows = []
+    parse_err = 0
+    total_seen = 0
+    notes = []
+    used_files = [str(f) for f in files[:20]]
+    limit = max_rows if max_rows > 0 else 10**9
+
+    for fp in files:
+        if len(rows) + parse_err >= limit:
+            break
+        ext = fp.suffix.lower()
+        if ext == ".jsonl":
+            with fp.open("r", encoding="utf-8", errors="ignore") as fh:
+                for ln in fh:
+                    if not ln.strip():
+                        continue
+                    total_seen += 1
+                    if len(rows) + parse_err >= limit:
+                        continue
+                    try:
+                        obj = json.loads(ln)
+                        if isinstance(obj, dict):
+                            rows.append(obj)
+                        else:
+                            rows.append({"value": obj})
+                    except Exception:
+                        parse_err += 1
+        elif ext == ".json":
+            try:
+                obj = json.loads(fp.read_text(encoding="utf-8", errors="ignore"))
+                if isinstance(obj, list):
+                    for item in obj:
+                        total_seen += 1
+                        if len(rows) + parse_err >= limit:
+                            continue
+                        rows.append(item if isinstance(item, dict) else {"value": item})
+                elif isinstance(obj, dict):
+                    wrapped = None
+                    for k in ("data", "rows", "examples", "items", "records"):
+                        if isinstance(obj.get(k), list):
+                            wrapped = obj[k]
+                            break
+                    if wrapped is not None:
+                        for item in wrapped:
+                            total_seen += 1
+                            if len(rows) + parse_err >= limit:
+                                continue
+                            rows.append(item if isinstance(item, dict) else {"value": item})
+                    else:
+                        total_seen += 1
+                        rows.append(obj)
+                else:
+                    parse_err += 1
+            except Exception as exc:
+                parse_err += 1
+                notes.append(f"{fp.name}: json parse error ({exc})")
+        elif ext in (".csv", ".tsv"):
+            delim = "\t" if ext == ".tsv" else ","
+            try:
+                with fp.open("r", encoding="utf-8", errors="ignore", newline="") as fh:
+                    reader = csv.DictReader(fh, delimiter=delim)
+                    for row in reader:
+                        total_seen += 1
+                        if len(rows) + parse_err >= limit:
+                            continue
+                        if None in row:
+                            parse_err += 1
+                        rows.append({k: v for k, v in row.items() if k is not None})
+            except Exception as exc:
+                parse_err += 1
+                notes.append(f"{fp.name}: csv parse error ({exc})")
+        elif ext == ".parquet":
+            loaded_pq = False
+            try:
+                import pyarrow.parquet as pq
+                pf = pq.ParquetFile(str(fp))
+                total_seen += int(pf.metadata.num_rows or 0)
+                rem = max(0, limit - (len(rows) + parse_err))
+                if rem > 0:
+                    tbl = pf.read()
+                    if len(tbl) > rem:
+                        tbl = tbl.slice(0, rem)
+                    rows.extend(tbl.to_pylist())
+                loaded_pq = True
+            except ImportError:
+                pass
+            except Exception as exc:
+                parse_err += 1
+                notes.append(f"{fp.name}: pyarrow error ({exc})")
+                loaded_pq = True
+            if not loaded_pq:
+                try:
+                    import pandas as pd
+                    df = pd.read_parquet(str(fp))
+                    total_seen += len(df)
+                    rem = max(0, limit - (len(rows) + parse_err))
+                    if rem > 0:
+                        rows.extend(df.head(rem).to_dict(orient="records"))
+                    loaded_pq = True
+                except Exception as exc:
+                    parse_err += 1
+                    notes.append(f"{fp.name}: parquet requires pyarrow or pandas ({exc})")
+    return rows, total_seen, parse_err, notes, used_files
+
+def _detect_fields(rows):
+    sample = rows[:50]
+    mfield = CFG.get("messages_field") or ""
+    pfield = CFG.get("prompt_field") or ""
+    tfield = CFG.get("target_field") or ""
+    lfield = CFG.get("label_field") or ""
+    if not mfield:
+        for c in MSG_CANDS:
+            if any(isinstance(r.get(c), list) for r in sample):
+                mfield = c
+                break
+    if not pfield and not mfield:
+        for c in PROMPT_CANDS:
+            if any(c in r for r in sample):
+                pfield = c
+                break
+    if not tfield and not mfield:
+        for c in TARGET_CANDS:
+            if any(c in r and c != pfield for r in sample):
+                tfield = c
+                break
+    if not lfield:
+        for c in LABEL_CANDS:
+            if any(c in r and c != pfield for r in sample):
+                lfield = c
+                break
+    return mfield, pfield, tfield, lfield
+
+def _extract_ptl(row, mfield, pfield, tfield, lfield):
+    prompt_s = ""
+    target_s = ""
+    label_s = ""
+    msg_err = ""
+    if mfield:
+        msgs = row.get(mfield)
+        if not isinstance(msgs, list) or not msgs:
+            msg_err = "missing_or_empty_messages"
+        else:
+            p_parts = []
+            t_parts = []
+            for m in msgs:
+                if not isinstance(m, dict):
+                    msg_err = "non_dict_message"
+                    continue
+                role = str(m.get("role") or m.get("from") or "").strip().lower()
+                content = m.get("content") if "content" in m else m.get("value")
+                if isinstance(content, list):
+                    content = " ".join(str(x.get("text", x) if isinstance(x, dict) else x) for x in content)
+                cstr = str(content or "").strip()
+                if role in ("assistant", "gpt", "model"):
+                    t_parts.append(cstr)
+                elif role in ("user", "human", "system", "tool"):
+                    p_parts.append(f"{role}: {cstr}")
+                else:
+                    msg_err = f"unknown_role:{role or '?'}"
+            prompt_s = "\n".join(x for x in p_parts if x).strip()
+            target_s = "\n".join(x for x in t_parts if x).strip()
+    else:
+        if pfield and pfield in row and row.get(pfield) is not None:
+            prompt_s = str(row.get(pfield)).strip()
+        if tfield and tfield in row and row.get(tfield) is not None:
+            target_s = str(row.get(tfield)).strip()
+    if lfield and lfield in row and row.get(lfield) is not None:
+        label_s = str(row.get(lfield)).strip()
+    return prompt_s, target_s, label_s, msg_err
+
+def _count_nonfinite(obj):
+    if isinstance(obj, float):
+        return 1 if _is_nonfinite(obj) else 0
+    if isinstance(obj, dict):
+        return sum(_count_nonfinite(v) for v in obj.values())
+    if isinstance(obj, list):
+        return sum(_count_nonfinite(v) for v in obj)
+    return 0
+
+rows, total_seen, parse_err, notes, used_files = _load_records(CFG["dataset"], MAX_ROWS)
+mfield, pfield, tfield, lfield = _detect_fields(rows)
+
+n_ok = len(rows)
+n_chk = n_ok + parse_err
+key_counter = collections.Counter()
+missing_req = 0
+empty_prompt = 0
+empty_target = 0
+prompt_eq_target = 0
+degen_repeat = 0
+nonfinite_cnt = 0
+msg_errors = 0
+
+prompt_lens = []
+target_lens = []
+pair_hashes = set()
+dup_cnt = 0
+prompt_to_targets = collections.defaultdict(set)
+prompt_orig_example = {}
+label_counts = collections.Counter()
+norm_prompts_train = set()
+samples = []
+
+req_fields = [f for f in (mfield, pfield, tfield, lfield) if f]
+for idx, r in enumerate(rows):
+    nonfinite_cnt += _count_nonfinite(r)
+    key_counter[tuple(sorted(r.keys()))] += 1
+    if req_fields and any(f not in r for f in req_fields):
+        missing_req += 1
+    p_s, t_s, l_s, merr = _extract_ptl(r, mfield, pfield, tfield, lfield)
+    if merr:
+        msg_errors += 1
+    if mfield or pfield:
+        if not p_s:
+            empty_prompt += 1
+        else:
+            prompt_lens.append(len(p_s))
+    if mfield or tfield:
+        if not t_s:
+            empty_target += 1
+        else:
+            target_lens.append(len(t_s))
+            if _is_degenerate_repeat(t_s):
+                degen_repeat += 1
+    if p_s and t_s and _norm_text(p_s) == _norm_text(t_s):
+        prompt_eq_target += 1
+
+    np_s = _norm_text(p_s)
+    nt_s = _norm_text(t_s or l_s)
+    if np_s:
+        norm_prompts_train.add(np_s)
+        if nt_s:
+            prompt_to_targets[np_s].add(nt_s)
+            if np_s not in prompt_orig_example:
+                prompt_orig_example[np_s] = _trunc(p_s, 90)
+    if lfield and l_s:
+        label_counts[l_s] += 1
+
+    sig_src = f"{np_s}\x1f{nt_s}" if (np_s or nt_s) else json.dumps(r, sort_keys=True, ensure_ascii=False, default=str)
+    h = hashlib.sha256(sig_src.encode("utf-8", errors="ignore")).hexdigest()[:20]
+    if h in pair_hashes:
+        dup_cnt += 1
+    else:
+        pair_hashes.add(h)
+
+    if len(samples) < SAMPLES_N:
+        rec_s = {"index": idx}
+        if p_s:
+            rec_s["prompt"] = _trunc(p_s, 140)
+        if t_s:
+            rec_s["target"] = _trunc(t_s, 140)
+        if l_s and l_s != t_s:
+            rec_s["label"] = _trunc(l_s, 60)
+        if not p_s and not t_s:
+            rec_s["raw"] = _trunc(json.dumps(r, ensure_ascii=False, default=str), 180)
+        samples.append(rec_s)
+
+conflict_prompts = [k for k, v in prompt_to_targets.items() if len(v) >= 2]
+conflict_set = set(conflict_prompts)
+conflict_rows = sum(1 for r in rows if _norm_text(_extract_ptl(r, mfield, pfield, tfield, lfield)[0]) in conflict_set)
+conflict_samples = [
+    {"prompt": prompt_orig_example.get(k, k[:80]), "distinct_targets": sorted(list(prompt_to_targets[k]))[:3]}
+    for k in conflict_prompts[:3]
+]
+
+label_dist = {}
+if lfield and label_counts:
+    tot_l = sum(label_counts.values())
+    top5 = label_counts.most_common(5)
+    label_dist = {
+        "field": lfield,
+        "non_empty": tot_l,
+        "unique_count": len(label_counts),
+        "top1_rate": round(top5[0][1] / tot_l, 4) if tot_l else 0.0,
+        "top_values": [[_trunc(k, 40), c] for k, c in top5],
+    }
+
+eval_check = {"enabled": False}
+if CFG.get("eval_dataset"):
+    erows, etotal, eparse, enotes, efiles = _load_records(CFG["eval_dataset"], MAX_ROWS)
+    em, ep, et, el = _detect_fields(erows) if erows else (mfield, pfield, tfield, lfield)
+    overlap_cnt = 0
+    overlap_samples = []
+    for er in erows:
+        ep_s, et_s, el_s, _ = _extract_ptl(er, em, ep, et, el)
+        nep = _norm_text(ep_s)
+        net = _norm_text(et_s or el_s)
+        sig_src = f"{nep}\x1f{net}" if (nep or net) else json.dumps(er, sort_keys=True, ensure_ascii=False, default=str)
+        eh = hashlib.sha256(sig_src.encode("utf-8", errors="ignore")).hexdigest()[:20]
+        if (nep and nep in norm_prompts_train) or (eh in pair_hashes):
+            overlap_cnt += 1
+            if len(overlap_samples) < 3:
+                overlap_samples.append(_trunc(ep_s or str(er), 100))
+    eval_check = {
+        "enabled": True,
+        "path": str(CFG["eval_dataset"]),
+        "files": efiles,
+        "rows_checked": len(erows),
+        "parse_errors": eparse,
+        "overlap_count": overlap_cnt,
+        "overlap_rate": round(overlap_cnt / len(erows), 4) if erows else 0.0,
+        "overlap_samples": overlap_samples,
+        "notes": enotes,
+    }
+
+tok_check = {"enabled": False}
+tok_name = str(CFG.get("tokenizer") or "").strip()
+max_seq_len = int(CFG.get("max_seq_len") or 0)
+if tok_name:
+    tok_check = {"enabled": True, "tokenizer": tok_name, "max_seq_len": max_seq_len}
+    try:
+        from transformers import AutoTokenizer
+        tok = AutoTokenizer.from_pretrained(tok_name, trust_remote_code=bool(CFG.get("trust_remote_code")))
+        has_tpl = bool(getattr(tok, "chat_template", None))
+        pad_eq_eos = (tok.pad_token_id is not None and tok.eos_token_id is not None and tok.pad_token_id == tok.eos_token_id)
+        tok_check["has_chat_template"] = has_tpl
+        tok_check["pad_token_id"] = tok.pad_token_id
+        tok_check["eos_token_id"] = tok.eos_token_id
+        tok_check["pad_equals_eos"] = pad_eq_eos
+        tok_check["chat_template_missing_for_messages"] = bool(mfield and not has_tpl)
+
+        tok_limit = min(len(rows), int(CFG.get("tokenizer_rows", 500)))
+        full_lens = []
+        prompt_tok_lens = []
+        trunc_cnt = 0
+        no_sup_cnt = 0
+        comp_trunc_cnt = 0
+        missing_eos_cnt = 0
+        decoded_samples = []
+
+        for r in rows[:tok_limit]:
+            p_s, t_s, _, _ = _extract_ptl(r, mfield, pfield, tfield, lfield)
+            full_ids = None
+            p_ids = None
+            if mfield and has_tpl and isinstance(r.get(mfield), list):
+                msgs = r[mfield]
+                try:
+                    full_ids = tok.apply_chat_template(msgs, tokenize=True, add_generation_prompt=False)
+                    non_asst = [m for m in msgs if isinstance(m, dict) and str(m.get("role") or "").lower() != "assistant"]
+                    if non_asst:
+                        p_ids = tok.apply_chat_template(non_asst, tokenize=True, add_generation_prompt=True)
+                except Exception:
+                    full_ids = None
+            if full_ids is None:
+                p_ids = tok.encode(p_s, add_special_tokens=True) if p_s else []
+                sep = "\n" if (p_s and t_s) else ""
+                full_ids = tok.encode(f"{p_s}{sep}{t_s}", add_special_tokens=True)
+            if isinstance(full_ids, dict) and "input_ids" in full_ids:
+                full_ids = full_ids["input_ids"]
+            if isinstance(p_ids, dict) and "input_ids" in p_ids:
+                p_ids = p_ids["input_ids"]
+            flen = len(full_ids or [])
+            plen = len(p_ids or [])
+            full_lens.append(flen)
+            prompt_tok_lens.append(plen)
+            if tok.eos_token_id is not None and full_ids and full_ids[-1] != tok.eos_token_id:
+                missing_eos_cnt += 1
+            if max_seq_len > 0:
+                if flen > max_seq_len:
+                    trunc_cnt += 1
+                    if plen >= max_seq_len:
+                        no_sup_cnt += 1
+                    else:
+                        comp_trunc_cnt += 1
+            if len(decoded_samples) < SAMPLES_N and full_ids:
+                decoded_samples.append(_trunc(tok.decode(full_ids[:160], skip_special_tokens=False), 240))
+
+        tok_check["rows_tokenized"] = tok_limit
+        tok_check["full_tok_len"] = _len_summary(full_lens)
+        tok_check["prompt_tok_len"] = _len_summary(prompt_tok_lens)
+        tok_check["missing_eos_count"] = missing_eos_cnt
+        tok_check["missing_eos_rate"] = round(missing_eos_cnt / tok_limit, 4) if tok_limit else 0.0
+        tok_check["truncated_count"] = trunc_cnt
+        tok_check["truncated_rate"] = round(trunc_cnt / tok_limit, 4) if tok_limit else 0.0
+        tok_check["no_supervised_count"] = no_sup_cnt
+        tok_check["no_supervised_rate"] = round(no_sup_cnt / tok_limit, 4) if tok_limit else 0.0
+        tok_check["completion_truncated_count"] = comp_trunc_cnt
+        tok_check["completion_truncated_rate"] = round(comp_trunc_cnt / tok_limit, 4) if tok_limit else 0.0
+        tok_check["decoded_samples"] = decoded_samples
+    except Exception as exc:
+        tok_check["error"] = _trunc(str(exc), 180)
+
+report = {
+    "utc_time": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    "dataset": str(CFG["dataset"]),
+    "files": used_files,
+    "total_rows_seen": total_seen,
+    "rows_checked": n_ok,
+    "parse_errors": parse_err,
+    "parse_error_rate": round(parse_err / n_chk, 4) if n_chk else 0.0,
+    "fields": {"messages": mfield, "prompt": pfield, "target": tfield, "label": lfield},
+    "schema_variants": len(key_counter),
+    "missing_required_count": missing_req,
+    "missing_required_rate": round(missing_req / n_ok, 4) if n_ok else 0.0,
+    "message_error_count": msg_errors,
+    "message_error_rate": round(msg_errors / n_ok, 4) if n_ok else 0.0,
+    "empty_prompt_count": empty_prompt,
+    "empty_prompt_rate": round(empty_prompt / n_ok, 4) if (n_ok and (mfield or pfield)) else 0.0,
+    "empty_target_count": empty_target,
+    "empty_target_rate": round(empty_target / n_ok, 4) if (n_ok and (mfield or tfield)) else 0.0,
+    "prompt_equals_target_count": prompt_eq_target,
+    "prompt_equals_target_rate": round(prompt_eq_target / n_ok, 4) if n_ok else 0.0,
+    "degenerate_repeat_count": degen_repeat,
+    "degenerate_repeat_rate": round(degen_repeat / n_ok, 4) if n_ok else 0.0,
+    "nonfinite_count": nonfinite_cnt,
+    "exact_duplicate_count": dup_cnt,
+    "exact_duplicate_rate": round(dup_cnt / n_ok, 4) if n_ok >= 2 else 0.0,
+    "conflicting_prompt_count": len(conflict_prompts),
+    "conflicting_row_count": conflict_rows,
+    "conflicting_target_rate": round(conflict_rows / n_ok, 4) if n_ok else 0.0,
+    "conflicting_samples": conflict_samples,
+    "label_distribution": label_dist,
+    "char_len": {"prompt": _len_summary(prompt_lens), "target": _len_summary(target_lens)},
+    "eval_check": eval_check,
+    "tokenizer_check": tok_check,
+    "samples": samples,
+    "notes": notes,
+}
+print(CFG["marker"] + json.dumps(report, ensure_ascii=False))
+'''
+    return template.replace("__CFG_JSON__", repr(cfg_json))
+
+
+def evaluate_data_audit(report: dict[str, Any]) -> dict[str, Any]:
+    """Evaluate a raw dataset audit report into verdict=(pass|warn|fail) and deterministic findings."""
+    findings: list[dict[str, str]] = []
+
+    def add(severity: str, code: str, message: str) -> None:
+        findings.append({"severity": severity, "code": code, "message": message})
+
+    rows_ok = int(report.get("rows_checked") or 0)
+    perr = int(report.get("parse_errors") or 0)
+    perr_rate = float(report.get("parse_error_rate") or 0.0)
+    notes = report.get("notes") or []
+
+    if rows_ok == 0:
+        reason = "; ".join(str(n) for n in notes[:2]) or "0 valid rows loaded"
+        add("fail", "data.empty_dataset", f"dataset empty or unreadable ({reason})")
+    elif rows_ok < 20:
+        add("warn", "data.tiny_dataset", f"only {rows_ok} rows checked (<20)")
+
+    if perr_rate >= 0.05:
+        add("fail", "data.parse_error", f"parse_err={perr_rate * 100:.1f}% ({perr} rows)")
+    elif perr > 0:
+        add("warn", "data.parse_error", f"parse_err={perr_rate * 100:.2f}% ({perr} rows)")
+
+    nf = int(report.get("nonfinite_count") or 0)
+    if nf > 0:
+        add("fail", "data.nonfinite", f"{nf} NaN/Inf numeric value(s) in dataset")
+
+    mreq = float(report.get("missing_required_rate") or 0.0)
+    if mreq >= 0.10:
+        add("fail", "data.missing_required_field", f"required column missing in {mreq * 100:.1f}% of rows")
+    elif mreq > 0.01:
+        add("warn", "data.missing_required_field", f"required column missing in {mreq * 100:.1f}% of rows")
+
+    merr = float(report.get("message_error_rate") or 0.0)
+    if merr >= 0.05:
+        add("fail", "data.invalid_messages", f"invalid/empty chat messages in {merr * 100:.1f}% of rows")
+    elif merr > 0.0:
+        add("warn", "data.invalid_messages", f"invalid/empty chat messages in {merr * 100:.1f}% of rows")
+
+    ep = float(report.get("empty_prompt_rate") or 0.0)
+    if ep >= 0.10:
+        add("fail", "data.empty_prompt", f"empty prompt in {ep * 100:.1f}% of rows")
+    elif ep > 0.01:
+        add("warn", "data.empty_prompt", f"empty prompt in {ep * 100:.1f}% of rows")
+
+    et = float(report.get("empty_target_rate") or 0.0)
+    if et >= 0.10:
+        add("fail", "data.empty_target", f"empty target/completion in {et * 100:.1f}% of rows")
+    elif et > 0.01:
+        add("warn", "data.empty_target", f"empty target/completion in {et * 100:.1f}% of rows")
+
+    peq = float(report.get("prompt_equals_target_rate") or 0.0)
+    if peq >= 0.05:
+        add("fail", "data.prompt_equals_target", f"prompt == target in {peq * 100:.1f}% of rows")
+    elif peq > 0.0:
+        add("warn", "data.prompt_equals_target", f"prompt == target in {peq * 100:.1f}% of rows")
+
+    deg = float(report.get("degenerate_repeat_rate") or 0.0)
+    if deg >= 0.10:
+        add("fail", "data.degenerate_repeat", f"degenerate repetition loops in {deg * 100:.1f}% of targets")
+    elif deg > 0.02:
+        add("warn", "data.degenerate_repeat", f"degenerate repetition loops in {deg * 100:.1f}% of targets")
+
+    dup = float(report.get("exact_duplicate_rate") or 0.0)
+    if dup >= 0.50:
+        add("fail", "data.duplicates", f"exact duplicates={dup * 100:.1f}% ({report.get('exact_duplicate_count')}/{rows_ok})")
+    elif dup >= 0.20:
+        add("warn", "data.duplicates", f"exact duplicates={dup * 100:.1f}% ({report.get('exact_duplicate_count')}/{rows_ok})")
+
+    conf = float(report.get("conflicting_target_rate") or 0.0)
+    if conf >= 0.05:
+        add("fail", "data.conflicting_answers", f"same prompt maps to conflicting targets in {conf * 100:.1f}% of rows ({report.get('conflicting_prompt_count')} prompts)")
+    elif conf > 0.005:
+        add("warn", "data.conflicting_answers", f"conflicting targets in {conf * 100:.1f}% of rows ({report.get('conflicting_prompt_count')} prompts)")
+
+    ld = report.get("label_distribution") if isinstance(report.get("label_distribution"), dict) else {}
+    if ld:
+        ln = int(ld.get("non_empty") or 0)
+        luniq = int(ld.get("unique_count") or 0)
+        ltop1 = float(ld.get("top1_rate") or 0.0)
+        lf = str(ld.get("field") or "label")
+        if ln >= 10 and luniq <= 1:
+            add("fail", "data.label_collapse", f"label '{lf}' has only {luniq} unique value across {ln} rows")
+        elif ln >= 20 and ltop1 >= 0.95:
+            add("warn", "data.extreme_imbalance", f"label '{lf}' top-1 value covers {ltop1 * 100:.1f}% of rows")
+
+    evc = report.get("eval_check") if isinstance(report.get("eval_check"), dict) else {}
+    if evc.get("enabled"):
+        erows = int(evc.get("rows_checked") or 0)
+        ov_rate = float(evc.get("overlap_rate") or 0.0)
+        if erows == 0:
+            add("fail", "data.eval_unreadable", f"eval split unreadable or empty ({evc.get('path')})")
+        elif ov_rate >= 0.05:
+            add("fail", "data.train_eval_contamination", f"train/eval exact overlap={ov_rate * 100:.1f}% ({evc.get('overlap_count')}/{erows})")
+        elif ov_rate > 0.0:
+            add("warn", "data.train_eval_contamination", f"train/eval exact overlap={ov_rate * 100:.2f}% ({evc.get('overlap_count')}/{erows})")
+
+    tk = report.get("tokenizer_check") if isinstance(report.get("tokenizer_check"), dict) else {}
+    if tk.get("enabled"):
+        if tk.get("error"):
+            add("warn", "tokenizer.load_failed", f"could not load tokenizer '{tk.get('tokenizer')}': {tk.get('error')}")
+        else:
+            if tk.get("chat_template_missing_for_messages"):
+                add("fail", "data.no_chat_template", f"dataset has messages column but tokenizer '{tk.get('tokenizer')}' has no chat_template")
+            if tk.get("pad_equals_eos"):
+                add("warn", "config.pad_equals_eos", f"pad_token_id == eos_token_id ({tk.get('eos_token_id')}); verify EOS is not masked out in loss")
+            ns_rate = float(tk.get("no_supervised_rate") or 0.0)
+            ct_rate = float(tk.get("completion_truncated_rate") or 0.0)
+            me_rate = float(tk.get("missing_eos_rate") or 0.0)
+            if ns_rate >= 0.05:
+                add("fail", "data.no_supervised_tokens", f"truncation starvation: prompt >= max_seq_len ({tk.get('max_seq_len')}) on {ns_rate * 100:.1f}% of rows")
+            elif ns_rate > 0.0:
+                add("warn", "data.no_supervised_tokens", f"prompt >= max_seq_len ({tk.get('max_seq_len')}) on {ns_rate * 100:.1f}% of rows")
+            if ct_rate >= 0.25:
+                add("fail", "data.completion_truncated", f"completion truncated (>max_seq_len={tk.get('max_seq_len')}) on {ct_rate * 100:.1f}% of rows")
+            elif ct_rate >= 0.05:
+                add("warn", "data.completion_truncated", f"completion truncated (>max_seq_len={tk.get('max_seq_len')}) on {ct_rate * 100:.1f}% of rows")
+            if me_rate >= 0.10:
+                add("warn", "data.missing_eos", f"tokenized targets missing EOS on {me_rate * 100:.1f}% of rows")
+
+    fails = [f for f in findings if f["severity"] == "fail"]
+    warns = [f for f in findings if f["severity"] == "warn"]
+    if fails:
+        verdict = "fail"
+        gate = "BLOCKED — fix dataset/contract before full run"
+    elif warns:
+        verdict = "warn"
+        gate = "REVIEW WARNINGS before full run"
+    else:
+        verdict = "pass"
+        gate = "CLEAR TO TRAIN (verify decoded samples below)"
+
+    top_msgs = [f["message"] for f in (fails + warns)[:2]]
+    summary = "; ".join(top_msgs) if top_msgs else f"{rows_ok} rows checked; contract clean"
+    if len(summary) > 140:
+        summary = summary[:139] + "…"
+    return {
+        "verdict": verdict,
+        "gate": gate,
+        "fail_count": len(fails),
+        "warn_count": len(warns),
+        "findings": findings,
+        "summary": summary,
+    }
+
+
+def format_data_audit_report(report: dict[str, Any], evaluation: dict[str, Any], *, target_label: str = "local") -> str:
+    """Format a compact, decision-ready pre-flight dataset audit report."""
+    verdict = str(evaluation.get("verdict") or "pass").upper()
+    lines = [
+        f"=== COLAB-SYNC AUDIT-DATA [{target_label}] | VERDICT: {verdict} | {evaluation.get('gate', '')} ===",
+        f"Dataset: {report.get('dataset')} | rows={report.get('rows_checked', 0)}/{report.get('total_rows_seen', 0)} "
+        f"| parse_err={report.get('parse_errors', 0)} | schema_variants={report.get('schema_variants', 0)}",
+    ]
+    flds = report.get("fields") or {}
+    fbits = [f"{k}={v}" for k, v in flds.items() if v]
+    lines.append("Fields: " + (", ".join(fbits) if fbits else "(auto-detect found no standard prompt/target/label fields)"))
+    lines.append(
+        f"Quality: empty_prompt={report.get('empty_prompt_rate', 0)*100:.1f}% "
+        f"empty_target={report.get('empty_target_rate', 0)*100:.1f}% "
+        f"dup={report.get('exact_duplicate_rate', 0)*100:.1f}% "
+        f"conflict={report.get('conflicting_target_rate', 0)*100:.1f}% "
+        f"loop={report.get('degenerate_repeat_rate', 0)*100:.1f}% "
+        f"nonfinite={report.get('nonfinite_count', 0)}"
+    )
+    cl = report.get("char_len") or {}
+    pl = cl.get("prompt") or {}
+    tl = cl.get("target") or {}
+    if pl.get("count") or tl.get("count"):
+        lines.append(
+            f"CharLen: prompt(p50={pl.get('p50',0)},p95={pl.get('p95',0)},max={pl.get('max',0)}) | "
+            f"target(p50={tl.get('p50',0)},p95={tl.get('p95',0)},max={tl.get('max',0)})"
+        )
+    ld = report.get("label_distribution") or {}
+    if ld:
+        top_s = ", ".join(f"{k}:{c}" for k, c in (ld.get("top_values") or [])[:5])
+        lines.append(
+            f"Labels ({ld.get('field')}): unique={ld.get('unique_count')} top1={ld.get('top1_rate',0)*100:.1f}% [{top_s}]"
+        )
+    evc = report.get("eval_check") or {}
+    if evc.get("enabled"):
+        lines.append(
+            f"EvalLeakage ({evc.get('path')}): overlap={evc.get('overlap_count',0)}/{evc.get('rows_checked',0)} "
+            f"({evc.get('overlap_rate',0)*100:.2f}%)"
+        )
+    tk = report.get("tokenizer_check") or {}
+    if tk.get("enabled"):
+        if tk.get("error"):
+            lines.append(f"Tokenizer ({tk.get('tokenizer')}): ERROR {tk.get('error')}")
+        else:
+            ftl = tk.get("full_tok_len") or {}
+            lines.append(
+                f"Tokenizer ({tk.get('tokenizer')}, max_seq={tk.get('max_seq_len',0)}): "
+                f"tok_len(p50={ftl.get('p50',0)},p95={ftl.get('p95',0)},max={ftl.get('max',0)}) "
+                f"trunc={tk.get('truncated_rate',0)*100:.1f}% no_sup={tk.get('no_supervised_rate',0)*100:.1f}% "
+                f"missing_eos={tk.get('missing_eos_rate',0)*100:.1f}% pad==eos={tk.get('pad_equals_eos')}"
+            )
+            for idx, ds in enumerate((tk.get("decoded_samples") or [])[:3], 1):
+                lines.append(f"  decoded[{idx}]: {ds}")
+
+    samples = report.get("samples") or []
+    if samples:
+        lines.append("--- SAMPLE RECORDS (VERIFY MANUALLY) ---")
+        for s in samples:
+            bits = [f"#{s.get('index', '?')}"]
+            for k in ("prompt", "target", "label", "raw"):
+                if k in s:
+                    bits.append(f"{k}={s[k]}")
+            lines.append("  " + " | ".join(bits))
+
+    findings = evaluation.get("findings") or []
+    if findings:
+        lines.append("--- FINDINGS ---")
+        for f in findings:
+            lines.append(f"  [{f['severity'].upper()}] ({f['code']}) {f['message']}")
+    else:
+        lines.append("Findings: (none — all deterministic dataset checks passed)")
+    return "\n".join(lines)
+
+
+def cmd_audit_data(args: argparse.Namespace) -> int:
+    """Run 0-GPU pre-flight dataset & model-contract audit locally or on a Colab VM."""
+    cfg = {
+        "dataset": args.dataset,
+        "eval_dataset": args.eval_dataset or "",
+        "messages_field": args.messages_field or "",
+        "prompt_field": args.prompt_field or "",
+        "target_field": args.target_field or "",
+        "label_field": args.label_field or "",
+        "tokenizer": args.tokenizer or "",
+        "max_seq_len": int(args.max_seq_len or 0),
+        "max_rows": int(args.max_rows),
+        "tokenizer_rows": int(args.tokenizer_rows),
+        "samples": int(args.samples),
+        "trust_remote_code": bool(args.trust_remote_code),
+        "marker": DATA_AUDIT_JSON_MARKER,
+    }
+    script = _build_data_audit_script(cfg)
+    sess = (args.session or "").strip()
+    py_bin = (args.python or "").strip()
+
+    if sess:
+        sess = _check_session_owner(sess, allow_team=bool(args.allow_team))
+        acct = _resolve_sess_acct(sess, account=str(getattr(args, "account", "") or ""))
+        remote_py = shlex.quote(py_bin or "python3")
+        r = _ssh_run_with_429_retry(
+            sess,
+            f"{remote_py} -",
+            account=acct,
+            input_bytes=script.encode("utf-8"),
+            timeout=args.timeout,
+            retry_delay=args.retry_delay,
+        )
+        out = _decode_output(r.stdout)
+        err = _decode_output(r.stderr)
+        if r.returncode != 0:
+            print(f"ERROR: remote audit-data failed on {sess} (rc={r.returncode}): {err.strip() or out.strip()}", file=sys.stderr)
+            return r.returncode or 1
+        target_label = sess
+    else:
+        local_py = py_bin or sys.executable
+        r = subprocess.run([local_py, "-"], input=script, capture_output=True, text=True, timeout=args.timeout)
+        out = r.stdout or ""
+        err = r.stderr or ""
+        if r.returncode != 0:
+            print(f"ERROR: local audit-data failed (rc={r.returncode}): {err.strip() or out.strip()}", file=sys.stderr)
+            return r.returncode or 1
+        target_label = "local"
+
+    raw_json = ""
+    for ln in reversed(out.splitlines()):
+        if DATA_AUDIT_JSON_MARKER in ln:
+            raw_json = ln.split(DATA_AUDIT_JSON_MARKER, 1)[1].strip()
+            break
+    if not raw_json:
+        print(f"ERROR: audit-data returned no payload. stdout={out[-300:]!r}", file=sys.stderr)
+        return 1
+
+    report = json.loads(raw_json)
+    evaluation = evaluate_data_audit(report)
+    payload_out = {"target": target_label, "report": report, "evaluation": evaluation}
+
+    if args.out:
+        out_path = Path(args.out).expanduser().resolve()
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(payload_out, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    if args.remote_out and sess:
+        acct = _resolve_sess_acct(sess, account=str(getattr(args, "account", "") or ""))
+        rem_p = args.remote_out.strip()
+        up_cmd = f"mkdir -p $(dirname {shlex.quote(rem_p)}) && cat > {shlex.quote(rem_p)}"
+        _ssh_run_with_429_retry(
+            sess,
+            up_cmd,
+            account=acct,
+            input_bytes=(json.dumps(payload_out, ensure_ascii=False, indent=2) + "\n").encode("utf-8"),
+            timeout=30.0,
+            retry_delay=args.retry_delay,
+        )
+
+    if args.json:
+        print(json.dumps(payload_out, ensure_ascii=False, indent=2))
+    else:
+        print(format_data_audit_report(report, evaluation, target_label=target_label))
+
+    verdict = evaluation["verdict"]
+    if verdict == "fail":
+        return 2
+    if verdict == "warn" and args.fail_on_warn:
+        return 2
     return 0
 
 
@@ -630,8 +4552,45 @@ def build_parser() -> argparse.ArgumentParser:
     p_launch.add_argument("--runner", default=None, help="Override runner (default: 'python3 -u' for .py, 'bash' for .sh)")
     p_launch.add_argument("--verify-sec", type=float, default=2.0, help="Seconds to wait before kill -0 check (default: 2)")
     p_launch.add_argument("--retry-delay", type=float, default=5.0, help="Retry delay if step-2 hits SSH 429 (default: 5)")
-    p_launch.add_argument("script_args", nargs=argparse.REMAINDER, help="Optional args passed to script (prefix with --)")
+    p_launch.add_argument("--sync-every", type=float, default=None, help="Auto-start companion incremental off-machine sync every N minutes (default: 15 when --sync-dst is set)")
+    p_launch.add_argument("--sync-src", default=None, help="Remote local dir to sync off-machine (default: --remote-dir)")
+    p_launch.add_argument("--sync-dst", default=None, help="Remote bucket/repo URI (hf://buckets/..., hf://datasets/..., hf://models/..., gs://..., s3://..., or rclone remote:path)")
+    p_launch.add_argument("--sync-exclude", action="append", default=[], help="Extra exclude glob for companion watch-sync")
+    p_launch.add_argument("--audit-file", default="", help="Optional local data_audit.json gate; blocks launch (rc=2) if verdict is FAIL")
+    p_launch.add_argument("--no-hf-auth", action="store_true", help="Disable automatic stdin injection of local HF token into ~/.cache/huggingface/token")
+    p_launch.add_argument("script_args", nargs="*", help="Optional args passed to script (prefix flag args with --)")
     p_launch.set_defaults(func=cmd_launch)
+
+    p_ws = sub.add_parser(
+        "watch-sync",
+        help="Start detached zero-GPU periodic incremental off-machine checkpoint/cache sync daemon",
+    )
+    p_ws.add_argument("-s", "--session", required=True, help="Target Colab session name")
+    p_ws.add_argument("--src", required=True, help="Remote local directory on VM to sync (e.g. /content/<task>/runs)")
+    p_ws.add_argument("--dst", required=True, help="Remote destination URI (hf://buckets/..., hf://datasets/..., hf://models/..., gs://..., s3://..., or rclone remote:path)")
+    p_ws.add_argument("--every-min", type=float, default=15.0, help="Sync cadence in minutes (default: 15)")
+    p_ws.add_argument("--watch-pid-file", default="", help="Optional job PID file; runs one final sync and exits once that PID ends")
+    p_ws.add_argument("--remote-dir", default=None, help="Dir for daemon script/log/status (default: /content/<session>)")
+    p_ws.add_argument("--name", default="watch_sync", help="Daemon name stem (default: watch_sync)")
+    p_ws.add_argument("--exclude", action="append", default=[], help="Additional glob pattern to exclude")
+    p_ws.add_argument("--log", default=None, help="Remote sync log path (default: <remote-dir>/<name>.log)")
+    p_ws.add_argument("--pid-file", default=None, help="Remote sync PID file (default: <remote-dir>/<name>.pid)")
+    p_ws.add_argument("--status-file", default=None, help="Atomic JSON RPO status path (default: <remote-dir>/last_sync.json)")
+    p_ws.add_argument("--once", action="store_true", help="Run a single sync cycle and exit")
+    p_ws.add_argument("--verify-sec", type=float, default=1.5, help="Seconds before liveness check (default: 1.5)")
+    p_ws.add_argument("--retry-delay", type=float, default=5.0, help="Retry delay on SSH 429 (default: 5)")
+    p_ws.add_argument("--no-hf-auth", action="store_true", help="Disable automatic stdin injection of local HF token into ~/.cache/huggingface/token")
+    p_ws.set_defaults(func=cmd_watch_sync)
+
+    p_ahf = sub.add_parser(
+        "auth-hf",
+        help="Safely inject local HuggingFace token into remote ~/.cache/huggingface/token (0600) via stdin",
+    )
+    p_ahf.add_argument("-s", "--session", required=True, help="Target Colab session name")
+    p_ahf.add_argument("--force", action="store_true", help="Overwrite existing remote ~/.cache/huggingface/token")
+    p_ahf.add_argument("--timeout", type=float, default=30.0, help="SSH timeout seconds (default: 30)")
+    p_ahf.add_argument("--retry-delay", type=float, default=5.0, help="Retry delay on SSH 429 (default: 5)")
+    p_ahf.set_defaults(func=cmd_auth_hf)
 
     p_exec = sub.add_parser("exec", help="Run `colab exec` inside a hard OS process-group timeout")
     p_exec.add_argument("-s", "--session", required=True, help="Target Colab session name")
@@ -640,6 +4599,33 @@ def build_parser() -> argparse.ArgumentParser:
     p_exec.add_argument("--timeout", type=float, default=45.0, help="Timeout passed to colab exec (default: 45)")
     p_exec.add_argument("--grace", type=float, default=15.0, help="Extra seconds before hard SIGKILL (default: 15)")
     p_exec.set_defaults(func=cmd_exec)
+
+    p_pre = sub.add_parser(
+        "prestage",
+        help="Safely pre-stage code, venv, & weights onto a reserved active VM (zero-GPU, low I/O, disk-guarded)",
+    )
+    p_pre.add_argument("-s", "--session", required=True, help="Target active Colab session to pre-stage onto")
+    p_pre.add_argument("--task", required=True, help="Waiting <owner>-<task> (isolates files under /content/<task>)")
+    p_pre.add_argument("--local-dir", default=None, help="Optional local project root to clean-push into /content/<task>")
+    p_pre.add_argument("--script", default=None, help="Optional local .sh/.py pre-stage script (venv/weights/data download)")
+    p_pre.add_argument("--remote-dir", default=None, help="Override remote dir (default: /content/<task>)")
+    p_pre.add_argument("--hf-cache", default="/content/hf_cache", help="Shared HF_HOME cache dir (default: /content/hf_cache)")
+    p_pre.add_argument("--min-free-gb", type=float, default=50.0, help="Hard minimum free disk GiB required on target VM (default: 50, 0=disable)")
+    p_pre.add_argument("--max-workers", type=int, default=4, help="Throttled concurrency for HF/uv downloads (default: 4)")
+    p_pre.add_argument("--exclude", action="append", default=[], help="Additional glob pattern to exclude with --local-dir")
+    p_pre.add_argument("--include", action="append", default=[], help="Relative path to force-include with --local-dir")
+    p_pre.add_argument("--max-mb", type=float, default=20.0, help="Source tarball MiB cap with --local-dir (default: 20)")
+    p_pre.add_argument("--allow-large", action="store_true", help="Override --max-mb cap")
+    p_pre.add_argument("--log", default=None, help="Remote prestage log path (default: /content/<task>/prestage.log)")
+    p_pre.add_argument("--pid-file", default=None, help="Remote PID file (default: /content/<task>/prestage.pid)")
+    p_pre.add_argument("--runner", default=None, help="Override runner (default: 'python3 -u' for .py, 'bash' for .sh)")
+    p_pre.add_argument("--verify-sec", type=float, default=2.0, help="Seconds before liveness check (default: 2)")
+    p_pre.add_argument("--retry-delay", type=float, default=5.0, help="Retry delay if SSH hits 429 (default: 5)")
+    p_pre.add_argument("--timeout", type=float, default=120.0, help="Code push SSH timeout seconds (default: 120)")
+    p_pre.add_argument("--dry-run", action="store_true", help="Verify permission & free disk headroom without launching")
+    p_pre.add_argument("--no-hf-auth", action="store_true", help="Disable automatic stdin injection of local HF token into ~/.cache/huggingface/token")
+    p_pre.add_argument("script_args", nargs="*", help="Optional args passed to --script (prefix flag args with --)")
+    p_pre.set_defaults(func=cmd_prestage)
 
     p_jk = sub.add_parser("jit-key", help="Print deterministic ABI key (sm<CC>-cu<ver>-py<xy>-<pkg><ver>) for a VM")
     p_jk.add_argument("-s", "--session", required=True, help="Target Colab session name")
@@ -669,12 +4655,114 @@ def build_parser() -> argparse.ArgumentParser:
     p_jl.add_argument("--timeout", type=float, default=300.0, help="SSH timeout seconds (default: 300)")
     p_jl.set_defaults(func=cmd_jit_load)
 
+    p_svm = sub.add_parser(
+        "sync-vm",
+        help="Direct Old-VM -> New-VM pre-warm sync over HTTPS Runtime Proxy (zero Mac relay, zero SSH on old VM)",
+    )
+    p_svm.add_argument("-s", "--session", required=True, help="Target New VM session name")
+    p_svm.add_argument("--from", "--from-session", dest="from_session", required=True, help="Source Old VM session name")
+    p_svm.add_argument(
+        "--src",
+        action="append",
+        required=True,
+        help="Remote path on Old VM to pull (repeatable, e.g. --src /content/<old>/runs --src /content/<old>/assets)",
+    )
+    p_svm.add_argument(
+        "--dest",
+        default=None,
+        help="Optional destination path on New VM (single --src maps directly to --dest; multiple --src land under <dest>/<basename>; omitted keeps exact paths)",
+    )
+    p_svm.add_argument("--exclude", action="append", default=[], help="Additional glob pattern to exclude")
+    p_svm.add_argument(
+        "--allow-unpacked-symlinks",
+        action="store_true",
+        help="Allow pulling /content/hf_cache or /content/venvs despite symlink dereferencing (default: blocked; use hf/uv on new VM)",
+    )
+    p_svm.add_argument("--workers", type=int, default=6, help="Concurrent HTTP streams/chunks on New VM (default: 6)")
+    p_svm.add_argument("--chunk-mb", type=float, default=16.0, help="Range chunk size MiB for large files (default: 16)")
+    p_svm.add_argument("--min-free-gb", type=float, default=20.0, help="Minimum free disk GiB on New VM (default: 20, 0=disable)")
+    p_svm.add_argument("--remote-dir", default=None, help="Directory on New VM for sync_vm script/log/status")
+    p_svm.add_argument("--log", default=None, help="Remote log path (default: <remote-dir>/sync_vm.log)")
+    p_svm.add_argument("--pid-file", default=None, help="Remote PID file (default: <remote-dir>/sync_vm.pid)")
+    p_svm.add_argument("--status-file", default=None, help="Remote status JSON (default: <remote-dir>/sync_vm_status.json)")
+    p_svm.add_argument("--wait", action="store_true", help="Poll status via zero-SSH REST until transfer finishes")
+    p_svm.add_argument("--allow-team", action="store_true", help="Allow pulling from a peer's opted-in VM on shared boards")
+    p_svm.add_argument("--verify-sec", type=float, default=2.0, help="Seconds before initial liveness check (default: 2)")
+    p_svm.add_argument("--retry-delay", type=float, default=5.0, help="Retry delay if SSH hits 429 (default: 5)")
+    p_svm.add_argument("--dry-run", action="store_true", help="Crawl source manifest via REST & verify target disk without writing to New VM")
+    p_svm.set_defaults(func=cmd_sync_vm)
+
+    p_ins = sub.add_parser(
+        "inspect",
+        help="Single-SSH patrol probe: GPU/disk/RPO + metric trends + artifact data sanity + optional patrol_spec.json early-stop gate",
+    )
+    p_ins.add_argument("-s", "--session", required=True, help="Target Colab session name")
+    p_ins.add_argument("--task", default="", help="Optional board task id (auto-resolved from session if omitted)")
+    p_ins.add_argument("--remote-dir", default=None, help="Remote task directory (default: /content/<task> or /content/<session>)")
+    p_ins.add_argument("--log", default="", help="Explicit remote log path (auto-discovers latest run/train log if omitted)")
+    p_ins.add_argument(
+        "--artifact",
+        action="append",
+        default=[],
+        help="Repeatable glob for output/eval artifacts relative to --remote-dir (auto-discovers jsonl/json/csv if omitted)",
+    )
+    p_ins.add_argument("--spec", default="", help="Remote patrol_spec.json path (default: <remote-dir>/patrol_spec.json if present)")
+    p_ins.add_argument("--local-spec", default="", help="Local patrol_spec.json path (overrides remote spec without uploading)")
+    p_ins.add_argument("--samples", type=int, default=3, help="Latest sample previews per artifact (default: 3)")
+    p_ins.add_argument("--tail-lines", type=int, default=30, help="Log tail lines to include in JSON output (default: 30)")
+    p_ins.add_argument("--timeout", type=float, default=45.0, help="SSH timeout seconds (default: 45)")
+    p_ins.add_argument("--retry-delay", type=float, default=5.0, help="Retry delay if SSH hits 429 (default: 5)")
+    p_ins.add_argument("--allow-team", action="store_true", help="Allow inspecting a teammate session on shared boards")
+    p_ins.add_argument("--update-board", action="store_true", help="Write evaluated health & summary directly into board.json active task")
+    p_ins.add_argument("--save-report", default="", help="Optional local path to save structured inspect JSON for audit trail")
+    p_ins.add_argument("--json", action="store_true", help="Emit structured JSON report + evaluation")
+    p_ins.set_defaults(func=cmd_inspect)
+
+    p_aud = sub.add_parser(
+        "audit-data",
+        help="0-GPU pre-flight dataset & model-contract gate (schema, empty/dup/conflicting labels, train/eval leakage, tokenizer truncation/EOS + decoded samples)",
+    )
+    p_aud.add_argument("dataset", help="Local or remote dataset file/dir (.jsonl/.json/.csv/.tsv/.parquet)")
+    p_aud.add_argument("-s", "--session", default="", help="Optional Colab session to audit remote dataset using VM filesystem/tokenizer")
+    p_aud.add_argument("--eval-dataset", default="", help="Optional held-out eval/val split to check train<->eval exact overlap/leakage")
+    p_aud.add_argument("--messages-field", default="", help="Explicit chat messages column name (auto-detected if omitted)")
+    p_aud.add_argument("--prompt-field", default="", help="Explicit prompt/input column name (auto-detected if omitted)")
+    p_aud.add_argument("--target-field", default="", help="Explicit target/completion column name (auto-detected if omitted)")
+    p_aud.add_argument("--label-field", default="", help="Explicit label/gold column name for class distribution & collapse check")
+    p_aud.add_argument("--tokenizer", default="", help="Optional HF tokenizer name/path to verify chat_template, pad==eos, truncation & decoded samples")
+    p_aud.add_argument("--max-seq-len", type=int, default=0, help="Max sequence length for truncation & zero-supervision starvation checks (requires --tokenizer)")
+    p_aud.add_argument("--max-rows", type=int, default=5000, help="Max rows to scan per split (default: 5000, 0=all)")
+    p_aud.add_argument("--tokenizer-rows", type=int, default=500, help="Max rows to tokenize when --tokenizer is set (default: 500)")
+    p_aud.add_argument("--samples", type=int, default=3, help="Real sample records (and decoded samples) to display (default: 3)")
+    p_aud.add_argument("--python", default="", help="Python interpreter for local/remote audit (e.g. /content/venvs/<proj>/bin/python)")
+    p_aud.add_argument("--trust-remote-code", action="store_true", help="Pass trust_remote_code=True when loading --tokenizer")
+    p_aud.add_argument("--out", default="", help="Write structured data_audit.json locally (can be passed to `colab-sync launch --audit-file`)")
+    p_aud.add_argument("--remote-out", default="", help="When -s is set, also write data_audit.json on the VM (e.g. /content/<task>/data_audit.json)")
+    p_aud.add_argument("--fail-on-warn", action="store_true", help="Exit 2 on WARN as well as FAIL")
+    p_aud.add_argument("--timeout", type=float, default=90.0, help="Audit execution timeout seconds (default: 90)")
+    p_aud.add_argument("--retry-delay", type=float, default=5.0, help="Retry delay on remote SSH 429 (default: 5)")
+    p_aud.add_argument("--allow-team", action="store_true", help="Allow auditing on a teammate session on shared boards")
+    p_aud.add_argument("--json", action="store_true", help="Emit structured JSON report + evaluation")
+    p_aud.set_defaults(func=cmd_audit_data)
+
+    for sp_cmd in (p_push, p_launch, p_ws, p_ahf, p_exec, p_pre, p_jk, p_js, p_jl, p_svm, p_ins, p_aud):
+        sp_cmd.add_argument("--account", default="", help="Override owning Colab account (auto-resolved from session if omitted)")
+    p_svm.add_argument("--from-account", default="", help="Override source VM's owning Colab account (auto-resolved if omitted)")
+
     return ap
 
 
 def main(argv: list[str] | None = None) -> int:
     ap = build_parser()
-    args = ap.parse_args(argv)
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    extra_script_args: list[str] = []
+    if raw_argv and raw_argv[0] in ("launch", "prestage") and "--" in raw_argv:
+        sep = raw_argv.index("--")
+        extra_script_args = raw_argv[sep + 1 :]
+        raw_argv = raw_argv[:sep]
+    args = ap.parse_args(raw_argv)
+    if extra_script_args and hasattr(args, "script_args"):
+        args.script_args = list(args.script_args or []) + extra_script_args
     return int(args.func(args))
 
 

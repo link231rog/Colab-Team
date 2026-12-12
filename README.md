@@ -31,11 +31,11 @@ flowchart LR
 
 ## Components
 
-- **`colab-team-dashboard` (alias `colab-top`)**: Read-only Textual UI (never allocates, stops, or SSH-probes peers). Shows live CU balance, burn rate, runway, resolved `[?]` rows, progress bars, wait queue, and your own `nvidia-smi` telemetry + log tail.
-- **`colab-grab`**: Stdlib-only multi-pool grabber. Filters `eligibleGpus`, probes `G4` + `A100 --high-mem`, checks warm handoffs every 5s during backoff/cooldown, and runs `--wake-agent codex|codex-queue|claude`, redacted Slack/Feishu/DingTalk webhooks, or `--wake-cmd`.
-- **`colab-board`**: Stdlib-only `flock`-backed task board (`wait`, `claim`, `progress`, `finish`, `reap`, `sync`).
-- **`colab-sync`**: Stdlib-only safe sync, 2-step launcher, bounded exec, and JIT cache CLI. `push` streams clean source tarballs via Python `tarfile` (zero macOS xattr noise, excludes `data/` and enforces a 20 MiB cap); `launch` verifies uploaded script byte count before `setsid` + liveness check (eliminating `cat && nohup ... &` 0-byte bugs); `exec` wraps `colab exec` in an OS process-group timeout; `jit-key`/`jit-save`/`jit-load` persist arch+ABI-keyed Triton/FlashInfer/TVM-FFI caches via object storage to skip 5-7m cold `nvcc` compiles.
-- **Agent Skill (`SKILL.md` + `references/`)**: Rules for total-CU tier selection, parallel 10m `L4` pilots, preserving preinstalled `torch`/CUDA (Python 3.12 serving venvs, source/data separation, authenticated model pulls), detached `colab-sync` runs, **active T+5m squeeze + 10m diagnostic patrols** (task-anchored without per-task CU caps, self-calibrating stage ETA, hot-fixing bottlenecks, and resuming in place from checkpoints), and **short-context / clean-shell isolation** for remote patrol loops.
+- **`colab-team-dashboard` (alias `colab-top`)**: Read-only Textual UI (never allocates, stops, or SSH-probes peers). Aggregates CU balance, burn rate, runway, per-account slot/cooldown status, resolved `[?]` rows, progress bars, wait queue, and your own `nvidia-smi` telemetry + log tail.
+- **`colab-grab`**: Stdlib-only multi-pool & multi-account unified grabber. Filters `eligibleGpus`, pools healthy accounts (`--account-policy parallel|balanced|order`, concurrent multi-account racing by default with instant `412` failover and automatic warm handoff of multi-win extras), probes `G4` + `A100 --high-mem`, checks warm handoffs every 5s during backoff/cooldown, supports companion `--dev-l4` env-debug VMs, and runs `--wake-agent codex|codex-queue|claude`, redacted Slack/Feishu/DingTalk webhooks, or `--wake-cmd`.
+- **`colab-board`**: Stdlib-only `flock`-backed task board (`wait`, `claim`, `progress`, `yield`, `finish`, `reap`, `sync`) plus multi-account profile management (`account add/list/set/test/remove/install-shim`) with zero-`gcloud` OAuth-to-ADC setup and a transparent `colab` routing shim (`colab_shim.py`).
+- **`colab-sync`**: Stdlib-only safe sync, 0-GPU pre-flight dataset auditor, 2-step launcher, incremental off-machine sync daemon, single-SSH patrol inspector, bounded exec, VM-to-VM sync, and JIT cache CLI with automatic per-session account routing (including cross-account `sync-vm`). `audit-data` runs deterministic 0-GPU dataset/contract checks (parse errors, missing fields, empty/duplicate/conflicting labels, label collapse, train↔eval leakage, optional tokenizer chat-template/truncation/EOS checks + 3 decoded samples) into `data_audit.json` (enforceable via `launch --audit-file`); `push` streams clean source tarballs via Python `tarfile` (zero macOS xattr noise, excludes `data/` and enforces a 20 MiB cap); `launch` verifies uploaded script byte count before `setsid` + liveness check, injects local HF token over `stdin` (`0600`) with `HF_TOKEN_PATH` pinning, and optionally attaches `watch-sync` (`<=15m` RPO to HF Buckets/Datasets/Models, GCS, or S3); `inspect` probes GPU/disk/RPO, SFT/RL/eval metric trajectories, paired `prompt -> output` samples, and `patrol_spec.json` early-stop gates in one SSH call; `exec` wraps `colab exec` in an OS process-group timeout; `jit-key`/`jit-save`/`jit-load` persist arch+ABI-keyed Triton/FlashInfer/TVM-FFI caches via object storage.
+- **Agent Skill (`SKILL.md` + `references/`)**: Rules for total-CU tier selection, **0-GPU `audit-data` pre-flight gate + parallel 10m `L4` E2E pilots**, preserving preinstalled `torch`/CUDA, detached `colab-sync` runs with `<=15m` off-machine RPO, **active T+5m squeeze + First-10-step/First-Eval gate + 10m 6-axis quality & early-stop patrols** (mechanical auto-stop on data/collapse faults vs scientific escalation on baseline lag), and short-context / clean-shell isolation.
 
 ## Installation (Single Machine)
 
@@ -72,9 +72,12 @@ colab-grab alice-sft --max-min 120 --eta-min 90 \
   --on-wake-fail hold
 colab-grab alice-eval --wake-agent claude --wake-session <session_id> --wake-workdir ~/my-project
 
-# 3. Safe source sync, 2-step detached launch, progress & handoff
+# 3. 0-GPU pre-flight dataset audit, safe source sync, 2-step detached launch, patrol & handoff
+colab-sync audit-data ./data/train.jsonl --eval-dataset ./data/eval.jsonl --out ./data_audit.json
 colab-sync push -s alice-sft-g4 .                          # Zero xattrs, excludes data/, 20 MiB cap
-colab-sync launch -s alice-sft-g4 ./scripts/setup_run.sh   # Byte-verified upload + setsid + liveness check
+colab-sync launch -s alice-sft-g4 ./scripts/setup_run.sh --audit-file ./data_audit.json \
+  --sync-every 15 --sync-src /content/alice-sft/runs --sync-dst hf://buckets/org/bucket/alice-sft/runs
+colab-sync inspect -s alice-sft-g4 --local-spec ./patrol_spec.json --update-board --save-report ./patrol.json
 colab-sync exec -s alice-sft-g4 --timeout 45 -f probe.py   # Hard-timeout fallback on SSH 429
 colab-sync jit-load -s alice-sft-g4 --remote hf://buckets/org/cache/jit --pkg sglang  # Restore arch-keyed JIT cache
 colab-board progress alice-sft --pct 65 --eta-min 25 --stage "step 325/500"
@@ -84,6 +87,27 @@ colab-board finish alice-sft --session alice-sft-g4 --allow-team
 # rc=4 GRACE_HOLD   -> Hold 10m; run `colab-board reap ... --offer-id <oid>` after TTL
 # rc=3 SAFE_TO_STOP -> Run `colab stop -s alice-sft-g4`
 colab-board sync
+```
+
+### Multi-Account Unified Pool (2+ Colab Accounts, Zero `gcloud`)
+
+Keep your existing default `colab login` (`oauth2` Keychain + `~/.config/colab-cli/sessions.json`) untouched, and add secondary PayG accounts via zero-`gcloud` browser OAuth (`0600` `adc.json` + isolated `accounts/<name>/sessions.json` + transparent `~/.local/bin/colab` routing shim):
+
+```bash
+# 1. Auto-register existing default login as `default` and add a second account `backup1`
+colab-board account add backup1           # Prompts once in browser; writes 0600 adc.json & installs `colab` shim
+colab-board account list                  # Show priority, max_active, cred paths, and shim status
+colab-board account test                  # Verify live balance & sessions across all enabled accounts
+
+# 2. Unified grabbing, cross-account transfer & aggregated TUI
+colab-grab alice-sft --max-min 120 --eta-min 90                  # Races all healthy accounts concurrently (--account-policy parallel|balanced|order)
+colab-grab alice-eval --account backup1 --eta-min 45             # Pin to one account
+colab-sync sync-vm -s alice-eval-g4 --from alice-sft-g4 --wait   # Auto-routes across accounts for VM-to-VM pull
+colab-top                                                        # Aggregated balance/slots + per-account [acct] tags
+
+# Optional management / clean rollback
+colab-board account set backup1 --priority 2 --max-active 2 [--disable|--enable]
+colab-board account uninstall-shim        # Restores original `~/.local/bin/colab`
 ```
 
 ## Multi-User Linux Server Deployment
