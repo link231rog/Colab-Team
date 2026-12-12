@@ -92,7 +92,8 @@ Inspect the `colab-sync inspect` output, live sample previews, and current stage
 
 1. **Throughput vs 5m Baseline**: Did `step/s` drop `>20%`, is GPU util/power oscillating, or is `>35%` VRAM idle with `>20m` remaining?
 2. **Stage & Pipeline Flow**: Which stage is active? Did prior stage outputs validate (file count, schema, non-empty)? Is eval, metric computation, checkpointing, or synchronous upload taking `>15%` of wall time or blocking GPU compute?
-3. **Artifact & Data Quality (Silent Corruption Gate)**: Never trust a traceback-free log alone. Inspect `data_audit.json` status, `colab-sync inspect` stats, and **paired `prompt -> output | gold/score` sample previews** on latest `.jsonl`/`.json`/`.csv` outputs:
+3. **Experiment Setup, Artifact & Data Quality (Silent Bug Gate)**: Never trust a traceback-free log alone. Inspect `colab-sync inspect`'s `setup` config checks, `data_audit.json` status, artifact stats, and **paired `prompt -> output | gold/score` sample previews**:
+   - **Experiment Setup / Config Flaws**: `fp16=True` instead of `bf16=True` on Ampere/Blackwell GPUs, `packing=True` combined with `completion_only_loss`/`assistant_only_loss` (corrupts loss masking), `eval_strategy=no` / `do_eval=False` (no mid-run validation), extreme `lr` (`>5e-3` or `<1e-7`), `max_grad_norm <= 0`, `num_train_epochs > 12`, tiny effective batch with high LR, or `max_seq_length` shorter than dataset p95 token length.
    - **Inference / Eval / Data-Gen**: parse-error rate, empty/null answers, truncated completions, collapsed duplicate outputs (same boilerplate repeated across distinct prompts), degenerate repetition loops, all-zero eval metrics, prompt↔output misalignment, or `NaN`/`Inf` scores.
    - **Training / SFT / Pretrain**: bad label masking (all `-100` or unmasked prompt tokens), wrong chat template / EOS token, corrupted shard / wrong dtype (`fp16` overflow instead of `bf16`).
 4. **Metric Trajectory, Mid-Run Eval & Early-Stop Gate**: Evaluate trend + variance + eval curve + baseline gap by task family (treat missing mid-run eval as `pending`/warning via `require_eval_by_step`, never as healthy):
@@ -109,8 +110,14 @@ Inspect the `colab-sync inspect` output, live sample previews, and current stage
    colab-board progress <owner>-<task> --pct <0-100> --eta-min <rem_min> [--phase run|sync] [--stage "<stage>"] --health ok|warn|abort --health-note "<summary>"
    ```
 
-**Mandatory Patrol Output & ROI Gate** (never end a patrol without an explicit decision):
-`[Patrol HH:MM | <stage>] step=N/Total (+dN, S step/s vs B base) | metric=... | data=<parse/empty/sample check> | health=OK|WARN|ABORT | GPU=U% VRAM=X/Y GiB P=W | RPO=Rm | ETA=Mm (vm_age=Hh/12h+) -> DECISION: KEEP | HOT_TUNE_RESUME | FIX_DATA_OR_CODE | EARLY_STOP_YIELD | STOP_OR_ESCALATE`
+**Exception-First Patrol Reporting (HARD RULE — Zero Boilerplate on Healthy Runs)**:
+- The user already monitors GPU util, VRAM, power, disk, RPO, and ETA on `colab-team-dashboard` (`colab-top`). **DO NOT repeat infra telemetry or write multi-line status recaps when everything is healthy.**
+- **When `HEALTH: OK` and `DECISION: KEEP`**: write board progress silently (`--update-board`) and report **1 ultra-short line only**:
+  `正常（step=N/Total，loss=X，eval=Y）。` (or literally `正常。` if no new eval yet).
+- **When abnormal (`WARN` / `ABORT` / `HOT_TUNE_RESUME` / `FIX_DATA_OR_CODE` / `EARLY_STOP_YIELD` / `STOP_OR_ESCALATE`)**: report ONLY:
+  1. **问题**：实验设置缺陷 / 数据样本异常 / 指标坍塌或落后基线
+  2. **证据**：具体配置项、指标数值或坏样本片段
+  3. **动作 / 决策**：已自动止损修复、已热调续跑，或需用户拍板项
 - Whenever an iso-semantics speedup or stage fix saves `> 3x` restart cost, save ckpt, kill only the inner PID, patch, and resume on the same VM.
 
 ## 3. Diagnosis & Intervention Matrix

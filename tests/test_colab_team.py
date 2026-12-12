@@ -5101,6 +5101,92 @@ def test_colab_sync_inspect_midrun_grpo_eval_and_data_audit_gates(tmp_path, monk
     assert saved_pat["evaluation"]["health"] == "warn"
 
 
+def test_colab_sync_inspect_terse_ok_and_experiment_setup_audit(tmp_path):
+    """Verify silent 1-line output on healthy runs and setup config bug detection in inspect."""
+    import colab_sync as cs
+
+    # 1. Healthy run -> default format_inspect_report is strictly 1 line (no GPU/Disk/Sync fluff); verbose=True shows full dump
+    healthy_rep = {
+        "remote_dir": "/content/alice-sft",
+        "gpus": [{"name": "NVIDIA RTX PRO 6000", "util_pct": 94.0, "vram_used_mib": 78000.0, "vram_total_mib": 97887.0, "power_w": 280.0, "temp_c": 65.0}],
+        "disk": {"free_gb": 120.0, "used_pct": 45.0},
+        "sync": {"found": True, "ok": True, "rpo_min": 4.0},
+        "spec": {},
+        "data_audit": {"found": True, "verdict": "pass", "rows_checked": 500, "fail_count": 0, "warn_count": 0},
+        "setup": {"found": True, "values": {"bf16": True, "fp16": False, "learning_rate": 2e-5, "eval_strategy": "steps"}},
+        "log": {
+            "found": True,
+            "age_min": 0.5,
+            "errors": {"oom": 0, "cuda_error": 0, "traceback": 0, "killed": 0, "nonfinite_lines": 0},
+            "metrics": {
+                "step": {"count": 10, "first": 10.0, "last": 120.0, "recent": [100.0, 110.0, 120.0], "has_nonfinite": False},
+                "loss": {"count": 10, "first": 2.1, "last": 0.95, "recent": [1.1, 1.0, 0.95], "has_nonfinite": False},
+                "eval_acc": {"count": 3, "first": 0.55, "last": 0.72, "recent": [0.55, 0.65, 0.72], "has_nonfinite": False},
+            },
+        },
+        "artifacts": [],
+    }
+    ev_ok = cs.evaluate_inspect_report(healthy_rep)
+    assert ev_ok["health"] == "ok" and ev_ok["recommended_decision"] == "KEEP"
+    terse = cs.format_inspect_report(healthy_rep, ev_ok, session="alice-sft-g4")
+    assert len(terse.splitlines()) == 1
+    assert terse.startswith("OK [alice-sft-g4]") and "正常" in terse
+    assert "GPU:" not in terse and "Disk:" not in terse and "Board update:" not in terse
+
+    full = cs.format_inspect_report(healthy_rep, ev_ok, session="alice-sft-g4", verbose=True)
+    assert len(full.splitlines()) >= 5
+    assert "GPU:" in full and "Board update:" in full
+
+    # 2. Remote probe discovers broken training_args.json + data_audit tok_len_p95 mismatch
+    rdir = tmp_path / "bad_setup_task"
+    (rdir / "runs").mkdir(parents=True)
+    (rdir / "data_audit.json").write_text(
+        json.dumps({
+            "evaluation": {"verdict": "pass", "summary": "ok", "findings": []},
+            "report": {"rows_checked": 400, "tokenizer_check": {"enabled": True, "full_tok_len": {"p95": 3072}}},
+        }),
+        encoding="utf-8",
+    )
+    (rdir / "runs" / "training_args.json").write_text(
+        json.dumps({
+            "fp16": True,
+            "bf16": False,
+            "packing": True,
+            "completion_only_loss": True,
+            "eval_strategy": "no",
+            "learning_rate": 0.05,
+            "max_grad_norm": 0.0,
+            "num_train_epochs": 20,
+            "max_seq_length": 1024,
+        }),
+        encoding="utf-8",
+    )
+    probe_script = cs._build_inspect_probe_script(remote_dir=str(rdir), samples=1)
+    r = subprocess.run([sys.executable, "-"], input=probe_script, capture_output=True, text=True, timeout=20)
+    assert r.returncode == 0, r.stderr
+    raw_line = next(ln for ln in reversed(r.stdout.splitlines()) if cs.INSPECT_JSON_MARKER in ln)
+    rep_bad = json.loads(raw_line.split(cs.INSPECT_JSON_MARKER, 1)[1])
+    assert rep_bad["setup"]["found"] is True
+
+    ev_bad = cs.evaluate_inspect_report(rep_bad)
+    codes = {f["code"] for f in ev_bad["findings"]}
+    assert ev_bad["health"] == "abort"
+    assert "setup_fp16_precision" in codes
+    assert "setup_packing_completion_conflict" in codes
+    assert "setup_no_midrun_eval" in codes
+    assert "setup_lr_too_high" in codes
+    assert "setup_grad_clip_disabled" in codes
+    assert "setup_overtraining_epochs" in codes
+    assert "setup_max_seq_too_short" in codes
+
+    # Findings-first formatting on abnormal run omits GPU/Disk noise when no runtime/sync finding
+    fmt_bad = cs.format_inspect_report(rep_bad, ev_bad, session="alice-sft-g4")
+    fmt_lines = fmt_bad.splitlines()
+    assert fmt_lines[1] == "--- FINDINGS ---"
+    assert "Setup:" in fmt_bad and "Board update:" not in fmt_bad
+
+
+
 
 
 

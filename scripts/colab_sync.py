@@ -2614,12 +2614,15 @@ for ap_cand in (REMOTE_DIR / "data_audit.json", REMOTE_DIR / "logs" / "data_audi
             if isinstance(ao, dict):
                 ev = ao.get("evaluation") if isinstance(ao.get("evaluation"), dict) else ao
                 rep = ao.get("report") if isinstance(ao.get("report"), dict) else ao
+                tk_c = rep.get("tokenizer_check") if isinstance(rep.get("tokenizer_check"), dict) else {{}}
+                ftl = tk_c.get("full_tok_len") if isinstance(tk_c.get("full_tok_len"), dict) else {{}}
                 data_audit = {{
                     "found": True,
                     "path": str(ap_cand),
                     "verdict": str(ev.get("verdict") or "unknown").lower(),
                     "summary": _trunc(ev.get("summary") or "", 120),
                     "rows_checked": int(rep.get("rows_checked") or 0),
+                    "tok_len_p95": int(ftl.get("p95") or 0),
                     "fail_count": sum(1 for f in (ev.get("findings") or []) if isinstance(f, dict) and f.get("severity") == "fail"),
                     "warn_count": sum(1 for f in (ev.get("findings") or []) if isinstance(f, dict) and f.get("severity") == "warn"),
                 }}
@@ -2627,6 +2630,81 @@ for ap_cand in (REMOTE_DIR / "data_audit.json", REMOTE_DIR / "logs" / "data_audi
         except Exception as exc:
             data_audit = {{"found": True, "path": str(ap_cand), "verdict": "fail", "summary": f"invalid json: {{exc}}"}}
             break
+
+# 5c. Experiment setup & training config audit (catches silent fp16/no-eval/packing/lr/seq-len flaws)
+SETUP_KEYS = {{
+    "learning_rate", "lr", "fp16", "bf16", "packing", "completion_only_loss", "assistant_only_loss",
+    "eval_strategy", "evaluation_strategy", "do_eval", "max_grad_norm", "warmup_ratio", "warmup_steps",
+    "per_device_train_batch_size", "gradient_accumulation_steps", "num_train_epochs", "max_steps",
+    "max_seq_length", "max_length", "max_prompt_length", "max_completion_length",
+    "lora_r", "r", "lora_alpha", "target_modules", "seed", "pad_token_id", "eos_token_id",
+}}
+SETUP_FILENAMES = (
+    "training_args.json", "train_config.json", "run_config.json", "args.json",
+    "adapter_config.json", "trainer_state.json", "config.yaml", "hparams.yaml", "train_config.yaml",
+)
+setup_cfg = {{"found": False, "files": [], "values": {{}}}}
+
+def _parse_simple_yaml(text):
+    out = {{}}
+    for ln in text.splitlines():
+        s = ln.strip()
+        if not s or s.startswith("#") or ":" not in s:
+            continue
+        k, v = s.split(":", 1)
+        k = k.strip().strip("'\\\"")
+        v = v.split("#", 1)[0].strip().strip("'\\\"")
+        if not k or not v:
+            continue
+        low = v.lower()
+        if low == "true":
+            out[k] = True
+        elif low == "false":
+            out[k] = False
+        elif low in ("null", "none", "~"):
+            out[k] = None
+        else:
+            fv = _safe_float(v)
+            out[k] = fv if fv is not None else v
+    return out
+
+def _collect_setup_dict(obj, depth=0):
+    if depth > 2 or not isinstance(obj, dict):
+        return
+    for k, v in obj.items():
+        lk = str(k).lower()
+        if lk in SETUP_KEYS and lk not in setup_cfg["values"] and not isinstance(v, dict):
+            setup_cfg["values"][lk] = v
+        elif isinstance(v, dict):
+            _collect_setup_dict(v, depth + 1)
+
+cfg_cands = []
+for fn in SETUP_FILENAMES:
+    for base in (REMOTE_DIR, REMOTE_DIR / "runs", REMOTE_DIR / "outputs", REMOTE_DIR / "configs"):
+        p = base / fn
+        if p.is_file():
+            cfg_cands.append(p)
+for sub_pat in ("runs/*/training_args.json", "runs/*/run_config.json", "runs/*/adapter_config.json", "outputs/*/training_args.json"):
+    for m in sorted(REMOTE_DIR.glob(sub_pat)):
+        if m.is_file() and m not in cfg_cands:
+            cfg_cands.append(m)
+cfg_cands.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+for cp in cfg_cands[:6]:
+    try:
+        raw_c = cp.read_text(encoding="utf-8", errors="ignore")
+        if cp.suffix.lower() in (".yaml", ".yml"):
+            parsed_c = _parse_simple_yaml(raw_c)
+        else:
+            parsed_c = json.loads(raw_c)
+        if isinstance(parsed_c, dict):
+            before_n = len(setup_cfg["values"])
+            _collect_setup_dict(parsed_c)
+            if len(setup_cfg["values"]) > before_n:
+                setup_cfg["files"].append(str(cp))
+    except Exception:
+        pass
+if setup_cfg["values"]:
+    setup_cfg["found"] = True
 
 # 6. Locate & parse log file
 def _find_log():
@@ -3115,6 +3193,7 @@ report = {{
     "sync": sync_info,
     "spec": spec,
     "data_audit": data_audit,
+    "setup": setup_cfg,
     "log": log_info,
     "artifacts": artifacts,
 }}
@@ -3304,6 +3383,41 @@ def evaluate_inspect_report(
     if da.get("found") and str(da.get("verdict") or "").lower() == "fail":
         add("abort", "data", "data_audit_failed", f"pre-flight data_audit.json FAILED: {da.get('summary') or 'see data_audit.json'}")
 
+    # Experiment setup / training config sanity checks
+    setup_obj = report.get("setup") if isinstance(report.get("setup"), dict) else {}
+    svals = setup_obj.get("values") if isinstance(setup_obj.get("values"), dict) else {}
+    if svals:
+        gpu_name_u = str((gpus[0].get("name") if gpus and isinstance(gpus[0], dict) else "") or "").upper()
+        ampere_plus = any(tok in gpu_name_u for tok in ("A100", "L4", "G4", "H100", "H200", "RTX PRO 6000", "B200", "A10"))
+        if svals.get("fp16") is True and svals.get("bf16") is not True and (ampere_plus or not gpu_name_u):
+            add("warn", "setup", "setup_fp16_precision", "config uses fp16=True instead of bf16=True (risk of silent overflow)")
+        if svals.get("packing") is True and (svals.get("completion_only_loss") is True or svals.get("assistant_only_loss") is True):
+            add("abort", "setup", "setup_packing_completion_conflict", "packing=True combined with completion/assistant_only_loss masks wrong tokens")
+        ev_strat = str(svals.get("eval_strategy") or svals.get("evaluation_strategy") or "").strip().lower()
+        if ev_strat in ("no", "none") or svals.get("do_eval") is False:
+            add("warn", "setup", "setup_no_midrun_eval", "eval_strategy=no / do_eval=False — no mid-run validation configured")
+        lr_v = svals.get("learning_rate") if svals.get("learning_rate") is not None else svals.get("lr")
+        if isinstance(lr_v, (int, float)) and not isinstance(lr_v, bool):
+            lr_f = float(lr_v)
+            if lr_f > 5e-3:
+                add("abort", "setup", "setup_lr_too_high", f"learning_rate={lr_f:.3g} dangerously high for LLM fine-tuning")
+            elif 0.0 < lr_f < 1e-7:
+                add("warn", "setup", "setup_lr_too_low", f"learning_rate={lr_f:.3g} too low to learn")
+            bs = svals.get("per_device_train_batch_size")
+            ga = svals.get("gradient_accumulation_steps", 1)
+            if isinstance(bs, (int, float)) and isinstance(ga, (int, float)) and (bs * ga) <= 2 and lr_f >= 1e-4:
+                add("warn", "setup", "setup_small_batch_high_lr", f"effective_batch={int(bs * ga)} with high lr={lr_f:.3g}")
+        mgn = svals.get("max_grad_norm")
+        if isinstance(mgn, (int, float)) and not isinstance(mgn, bool) and float(mgn) <= 0.0:
+            add("warn", "setup", "setup_grad_clip_disabled", f"max_grad_norm={mgn} (gradient clipping disabled)")
+        ep_v = svals.get("num_train_epochs")
+        if isinstance(ep_v, (int, float)) and not isinstance(ep_v, bool) and float(ep_v) > 12.0:
+            add("warn", "setup", "setup_overtraining_epochs", f"num_train_epochs={ep_v} (>12 epochs; high overfitting risk)")
+        msl = svals.get("max_seq_length") or svals.get("max_length")
+        tok_p95 = int(da.get("tok_len_p95") or 0)
+        if isinstance(msl, (int, float)) and tok_p95 > 0 and float(msl) < tok_p95:
+            add("warn", "setup", "setup_max_seq_too_short", f"config max_seq_length={int(msl)} < dataset p95={tok_p95} tokens")
+
     if log.get("found") and log_age > 15.0 and gpu_util < 5.0:
         add("warn", "runtime", "log_stalled", f"Log stale {log_age:.0f}m with GPU idle ({gpu_util:.0f}%)")
 
@@ -3419,7 +3533,7 @@ def evaluate_inspect_report(
     elif warns:
         health = "warn"
         cats = {f["category"] for f in warns}
-        if "data" in cats or "metric" in cats:
+        if "data" in cats or "metric" in cats or "setup" in cats:
             rec = "STOP_OR_ESCALATE"
         elif "runtime" in cats and gpus and vram_pct < 65.0 and gpu_util > 5.0:
             rec = "HOT_TUNE_RESUME"
@@ -3454,30 +3568,65 @@ def format_inspect_report(
     *,
     session: str,
     task_id: str = "",
+    verbose: bool = False,
 ) -> str:
-    """Format a compact human/agent-readable patrol report."""
+    """Format an exception-first patrol report: 1 line when healthy, findings-first when abnormal."""
     health = str(evaluation.get("health") or "ok").upper()
     rec = str(evaluation.get("recommended_decision") or "KEEP")
+    findings = evaluation.get("findings") or []
+
+    # Exception-first quiet mode: healthy & KEEP -> single concise line (user reads dashboard for GPU/Disk/Sync)
+    if not verbose and health == "OK" and rec == "KEEP" and not findings:
+        step = evaluation.get("current_step")
+        log = report.get("log") or {}
+        lmetrics = log.get("metrics") or {}
+        key_order = ("loss", "train_loss", "eval_loss", "eval_acc", "eval_score", "reward_mean", "reward", "acc")
+        mbits = []
+        if step is not None:
+            mbits.append(f"step={step}")
+        for k in key_order:
+            m = lmetrics.get(k)
+            if isinstance(m, dict) and m.get("last") is not None:
+                if m.get("first") is not None and int(m.get("count") or 0) >= 2:
+                    mbits.append(f"{k}={m['first']:.4g}->{m['last']:.4g}")
+                else:
+                    mbits.append(f"{k}={m['last']:.4g}")
+            if len(mbits) >= 4:
+                break
+        tail = (" | " + " ".join(mbits)) if mbits else ""
+        return f"OK [{session}]{tail} — 正常"
+
     lines = [f"=== COLAB-SYNC INSPECT [{session}] | HEALTH: {health} | REC: {rec} ==="]
 
-    gpus = report.get("gpus") or []
-    if gpus:
-        g0 = gpus[0]
-        v_u = (g0.get("vram_used_mib") or 0) / 1024.0
-        v_t = (g0.get("vram_total_mib") or 0) / 1024.0
-        lines.append(
-            f"GPU: {g0.get('name', '?')} | util={g0.get('util_pct', '?')}% "
-            f"VRAM={v_u:.1f}/{v_t:.1f} GiB | P={g0.get('power_w', '?')}W T={g0.get('temp_c', '?')}C"
+    # Put findings FIRST so anomalies / setup bugs are visible immediately
+    if findings:
+        lines.append("--- FINDINGS ---")
+        for f in findings:
+            lines.append(f"  [{f['severity'].upper()}/{f['category']}] {f['message']}")
+    elif verbose:
+        lines.append("Findings: (none — outputs & metrics look healthy)")
+
+    fcats = {f.get("category") for f in findings}
+    if verbose or "runtime" in fcats or "sync" in fcats or rec == "HOT_TUNE_RESUME":
+        gpus = report.get("gpus") or []
+        if gpus:
+            g0 = gpus[0]
+            v_u = (g0.get("vram_used_mib") or 0) / 1024.0
+            v_t = (g0.get("vram_total_mib") or 0) / 1024.0
+            lines.append(
+                f"GPU: {g0.get('name', '?')} | util={g0.get('util_pct', '?')}% "
+                f"VRAM={v_u:.1f}/{v_t:.1f} GiB | P={g0.get('power_w', '?')}W T={g0.get('temp_c', '?')}C"
+            )
+        disk = report.get("disk") or {}
+        sync_i = report.get("sync") or {}
+        rpo_s = (
+            f"ok={sync_i.get('ok')} rpo={sync_i.get('rpo_min')}m"
+            if sync_i.get("found")
+            else "NO_WATCH_SYNC"
         )
-    disk = report.get("disk") or {}
-    sync_i = report.get("sync") or {}
-    rpo_s = (
-        f"ok={sync_i.get('ok')} rpo={sync_i.get('rpo_min')}m"
-        if sync_i.get("found")
-        else "NO_WATCH_SYNC"
-    )
-    disk_s = f"{disk.get('free_gb', '?')} GiB free ({disk.get('used_pct', '?')}% used)" if disk else "?"
-    lines.append(f"Disk: {disk_s} | Sync: {rpo_s} | Dir: {report.get('remote_dir', '?')}")
+        disk_s = f"{disk.get('free_gb', '?')} GiB free ({disk.get('used_pct', '?')}% used)" if disk else "?"
+        lines.append(f"Disk: {disk_s} | Sync: {rpo_s} | Dir: {report.get('remote_dir', '?')}")
+
     da = report.get("data_audit") or {}
     if da.get("found"):
         lines.append(
@@ -3486,12 +3635,20 @@ def format_inspect_report(
             + (f" | {da.get('summary')}" if da.get("summary") else "")
         )
 
+    setup_obj = report.get("setup") or {}
+    if setup_obj.get("found") and (verbose or "setup" in fcats):
+        sv = setup_obj.get("values") or {}
+        sbits = [f"{k}={sv[k]}" for k in ("learning_rate", "lr", "bf16", "fp16", "eval_strategy", "packing", "max_seq_length", "max_grad_norm") if k in sv]
+        if sbits:
+            lines.append("Setup: " + " | ".join(sbits[:8]))
+
     log = report.get("log") or {}
     if log.get("found"):
-        lines.append(
-            f"Log: {log.get('path')} ({log.get('size_bytes', 0)} B, age={log.get('age_min', '?')}m) "
-            f"| errors={log.get('errors', {})}"
-        )
+        if verbose or any(int(v or 0) > 0 for v in (log.get("errors") or {}).values()):
+            lines.append(
+                f"Log: {log.get('path')} ({log.get('size_bytes', 0)} B, age={log.get('age_min', '?')}m) "
+                f"| errors={log.get('errors', {})}"
+            )
         lmetrics = log.get("metrics") or {}
         if lmetrics:
             mbits = []
@@ -3503,11 +3660,11 @@ def format_inspect_report(
                 else:
                     mbits.append(f"{k}=?{nf}")
             lines.append("Metrics: " + " | ".join(mbits))
-    else:
+    elif verbose:
         lines.append("Log: (not found)")
 
     arts = report.get("artifacts") or []
-    if arts:
+    if arts and (verbose or "data" in fcats or "metric" in fcats or "spec" in fcats):
         lines.append("--- ARTIFACTS & DATA SANITY ---")
         for a in arts:
             aname = Path(str(a.get("path") or "?")).name
@@ -3539,25 +3696,18 @@ def format_inspect_report(
                 )
             for idx, sm in enumerate((a.get("samples") or [])[:3], 1):
                 lines.append(f"    sample[{idx}]: {sm}")
-    else:
+    elif verbose:
         lines.append("Artifacts: (none discovered under remote_dir)")
-
-    findings = evaluation.get("findings") or []
-    if findings:
-        lines.append("--- FINDINGS ---")
-        for f in findings:
-            lines.append(f"  [{f['severity'].upper()}/{f['category']}] {f['message']}")
-    else:
-        lines.append("Findings: (none — outputs & metrics look healthy)")
 
     if evaluation.get("gated_pending"):
         lines.append("Spec gates pending: " + ", ".join(evaluation["gated_pending"]))
 
-    tgt_task = task_id or session
-    note_q = shlex.quote(str(evaluation.get("summary") or ""))
-    lines.append(
-        f"Board update: colab-board progress {tgt_task} --health {evaluation['health']} --health-note {note_q}"
-    )
+    if verbose:
+        tgt_task = task_id or session
+        note_q = shlex.quote(str(evaluation.get("summary") or ""))
+        lines.append(
+            f"Board update: colab-board progress {tgt_task} --health {evaluation['health']} --health-note {note_q}"
+        )
     return "\n".join(lines)
 
 
@@ -3706,7 +3856,7 @@ def cmd_inspect(args: argparse.Namespace) -> int:
     if args.json:
         print(json.dumps(payload_out, ensure_ascii=False, indent=2))
     else:
-        print(format_inspect_report(report, evaluation, session=sess, task_id=task_id))
+        print(format_inspect_report(report, evaluation, session=sess, task_id=task_id, verbose=bool(getattr(args, "verbose", False))))
     return 0
 
 
@@ -4715,6 +4865,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ins.add_argument("--allow-team", action="store_true", help="Allow inspecting a teammate session on shared boards")
     p_ins.add_argument("--update-board", action="store_true", help="Write evaluated health & summary directly into board.json active task")
     p_ins.add_argument("--save-report", default="", help="Optional local path to save structured inspect JSON for audit trail")
+    p_ins.add_argument("-v", "--verbose", action="store_true", help="Print full GPU/disk/sync/artifact telemetry even when healthy")
     p_ins.add_argument("--json", action="store_true", help="Emit structured JSON report + evaluation")
     p_ins.set_defaults(func=cmd_inspect)
 
