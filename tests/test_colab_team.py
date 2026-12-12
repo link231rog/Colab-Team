@@ -2285,13 +2285,33 @@ exit 0
     st["active"]["alice-train"]["vm_born_at"] = now - 10.6 * 3600
     board.write_text(json.dumps(st), encoding="utf-8")
 
-    # 1) board show flags up= and >=10h ROLL_DUE
+    # 1a) 10h..11h -> board show shows AGE_10h remind only (not ROLL_DUE yet)
+    shw_10 = _run_py(SCRIPTS_DIR / "colab_board.py", ["show", "--no-live"], env)
+    assert shw_10.returncode == 0
+    assert "up=10h" in shw_10.stdout
+    assert "AGE_10h 10.6h" in shw_10.stdout
+    assert "ROLL_DUE" not in shw_10.stdout
+
+    # 1b) >=11h WITH short remaining ETA (25m left, finishes ~11.6h < 11.85h) -> FINISH_IN_PLACE (no roll!)
+    st = json.loads(board.read_text(encoding="utf-8"))
+    st["active"]["alice-train"]["vm_born_at"] = now - 11.2 * 3600
+    st["active"]["alice-train"]["eta_at"] = now + 25 * 60
+    board.write_text(json.dumps(st), encoding="utf-8")
+    shw_fin = _run_py(SCRIPTS_DIR / "colab_board.py", ["show", "--no-live"], env)
+    assert shw_fin.returncode == 0
+    assert "FINISH_IN_PLACE 11.2h" in shw_fin.stdout
+    assert "ROLL_DUE" not in shw_fin.stdout
+
+    # 1c) >=11h with long remaining ETA (90m) -> flags ROLL_DUE >=11h!
+    st = json.loads(board.read_text(encoding="utf-8"))
+    st["active"]["alice-train"]["eta_at"] = now + 90 * 60
+    board.write_text(json.dumps(st), encoding="utf-8")
     shw = _run_py(SCRIPTS_DIR / "colab_board.py", ["show", "--no-live"], env)
     assert shw.returncode == 0
-    assert "up=10h" in shw.stdout
-    assert "ROLL_DUE 10.6h>=10h!" in shw.stdout
+    assert "up=11h" in shw.stdout
+    assert "ROLL_DUE 11.2h>=11h!" in shw.stdout
 
-    # 2) reserve auto-pick skips >=10h VMs; explicit --session emits warning
+    # 2) reserve auto-pick skips >=11h VMs; explicit --session emits warning
     res_auto = _run_py(SCRIPTS_DIR / "colab_board.py", ["reserve", "alice-next"], env)
     assert res_auto.returncode == 1
     assert "rotation cutoff" in res_auto.stderr
@@ -2346,8 +2366,9 @@ exit 0
                     "owner": "alice",
                     "session": "alice-train-g4",
                     "endpoint": "ep-old-10h",
-                    "vm_born_at": t_now - 10.6 * 3600,
-                    "progress_pct": 85.0,
+                    "vm_born_at": t_now - 11.2 * 3600,
+                    "eta_at": t_now + 90 * 60,
+                    "progress_pct": 75.0,
                 }
             },
             sessions_ok=True,
@@ -2373,10 +2394,10 @@ exit 0
         async with app.run_test(size=(136, 36)) as pilot:
             await pilot.pause(0.2)
             row_vals = [str(c) for c in app.query_one("#sessions-table", ct.DataTable).get_row_at(0)]
-            assert any("ROLL10h" in v for v in row_vals), row_vals
-            assert any(v.startswith("10h") for v in row_vals), row_vals
+            assert any("ROLL11h" in v for v in row_vals), row_vals
+            assert any(v.startswith("11h") for v in row_vals), row_vals
             tel_hdr = str(app.query_one("#tel-header", ct.Static).render())
-            assert "Up 10h" in tel_hdr and "boot " in tel_hdr
+            assert "Up 11h" in tel_hdr and "boot " in tel_hdr
             tel_sync = str(app.query_one("#tel-sync", ct.Static).render())
             assert "ROLL_DUE!" in tel_sync
 
@@ -3491,9 +3512,9 @@ case "$CMD" in
     ;;
   sessions)
     if [[ "$ACCT" == "main" && -f "$MAIN_SF" ]]; then
-      python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); [print(f"[{{k}}] {{v.get(\"endpoint\",\"m-s-ep\")}} | Hardware: {{v.get(\"hardware\",\"L4\")}} | Shape: {{v.get(\"shape\",\"Standard\")}} | Variant: GPU") for k,v in d.items()]' "$MAIN_SF"
+      python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); [print("[%s] %s | Hardware: %s | Shape: %s | Variant: GPU" % (k, v.get("endpoint","m-s-ep"), v.get("hardware","L4"), v.get("shape","Standard"))) for k,v in d.items()]' "$MAIN_SF"
     elif [[ "$ACCT" == "backup1" && -f "$B2_SF" ]]; then
-      python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); [print(f"[{{k}}] {{v.get(\"endpoint\",\"m-s-ep\")}} | Hardware: {{v.get(\"hardware\",\"A100\")}} | Shape: {{v.get(\"shape\",\"High-RAM\")}} | Variant: GPU") for k,v in d.items()]' "$B2_SF"
+      python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); [print("[%s] %s | Hardware: %s | Shape: %s | Variant: GPU" % (k, v.get("endpoint","m-s-ep"), v.get("hardware","A100"), v.get("shape","High-RAM"))) for k,v in d.items()]' "$B2_SF"
     fi
     ;;
   ssh|exec|stop)

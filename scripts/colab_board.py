@@ -49,7 +49,48 @@ GENERIC_OWNERS = frozenset(
 DEFAULT_BOARD = Path.home() / ".config/colab-cli/board.json"
 DEFAULT_SESSIONS = Path.home() / ".config/colab-cli/sessions.json"
 ACTIVE_MAX_AGE_SEC = 26 * 3600  # Exceeds Colab's 24h hard VM lifetime cap
-DEFAULT_MAX_AGE_H = 10.0         # Proactive rotation cutoff; PayG preemption risk spikes >=12h
+DEFAULT_WARN_AGE_H = 10.0         # 10h: remind only (check ETA budget; do not grab replacement yet)
+DEFAULT_MAX_AGE_H = 11.0          # 11h: reserve/grab replacement cutoff (unless short ETA finishes <12h)
+DEFAULT_PREEMPT_AGE_H = 12.0      # 12h: high-risk PayG preemption cliff
+DEFAULT_FINISH_IN_PLACE_ETA_MIN = 45.0
+DEFAULT_SAFE_FINISH_CEIL_H = 11.85
+
+
+def assess_vm_rotation(vm_age_h: float, eta_min: float | None = None) -> dict[str, Any]:
+    """Classify VM age + remaining ETA into ok | remind | finish_in_place | roll_due | roll_now.
+
+    Policy:
+      - <10h: healthy (`ok`).
+      - 10h..11h: remind only (`remind`) unless remaining ETA finishes safely before 12h (`finish_in_place`).
+      - 11h..12h: reserve/grab replacement (`roll_due`), UNLESS remaining ETA is short (<=45m) and finishes
+        before ~11.85h (`finish_in_place` — keep running to completion instead of rolling).
+      - >=12h: high PayG preemption risk (`roll_now`), unless literally <=15m from completion (`finish_in_place`).
+    """
+    age = max(0.0, float(vm_age_h or 0.0))
+    rem = max(0.0, float(eta_min)) if eta_min is not None else None
+    finish_h = (age + rem / 60.0) if rem is not None else None
+
+    if age < DEFAULT_WARN_AGE_H:
+        return {"state": "ok", "should_roll": False, "eta_min": rem}
+
+    if age < DEFAULT_MAX_AGE_H:
+        if rem is not None and finish_h is not None and finish_h <= DEFAULT_SAFE_FINISH_CEIL_H:
+            return {"state": "finish_in_place", "should_roll": False, "eta_min": rem}
+        return {"state": "remind", "should_roll": False, "eta_min": rem}
+
+    if age < DEFAULT_PREEMPT_AGE_H:
+        if (
+            rem is not None
+            and finish_h is not None
+            and rem <= DEFAULT_FINISH_IN_PLACE_ETA_MIN
+            and finish_h <= DEFAULT_SAFE_FINISH_CEIL_H
+        ):
+            return {"state": "finish_in_place", "should_roll": False, "eta_min": rem}
+        return {"state": "roll_due", "should_roll": True, "eta_min": rem}
+
+    if rem is not None and rem <= 15.0:
+        return {"state": "finish_in_place", "should_roll": False, "eta_min": rem}
+    return {"state": "roll_now", "should_roll": True, "eta_min": rem}
 RECONCILE_GRACE_SEC = 120.0     # Avoid pruning freshly registered active entries
 PRIORITY_CREDIT_TTL_SEC = 6 * 3600  # Returning priority credit & VM return pin TTL
 RETURN_HOLD_DEFAULT_MIN = 30.0  # Default bounded hold when borrower finishes while lender is still paused
@@ -2830,7 +2871,19 @@ def cmd_show(args: argparse.Namespace) -> int:
         vm_born = float(a.get("vm_born_at") or a.get("started_at") or now)
         vm_age_h = max(0.0, (now - vm_born) / 3600.0)
         up_s = fmt_age(vm_born, now).removesuffix(" ago")
-        roll_s = f" [ROLL_DUE {vm_age_h:.1f}h>={DEFAULT_MAX_AGE_H:g}h!]" if vm_age_h >= DEFAULT_MAX_AGE_H else ""
+        eta_rem_m = max(0.0, (float(a["eta_at"]) - now) / 60.0) if a.get("eta_at") else None
+        rot = assess_vm_rotation(vm_age_h, eta_rem_m)
+        rstate = rot["state"]
+        if rstate == "roll_now":
+            roll_s = f" [ROLL_NOW {vm_age_h:.1f}h>=12h!]"
+        elif rstate == "roll_due":
+            roll_s = f" [ROLL_DUE {vm_age_h:.1f}h>={DEFAULT_MAX_AGE_H:g}h!]"
+        elif rstate == "remind":
+            roll_s = f" [AGE_10h {vm_age_h:.1f}h · remind only, roll @{DEFAULT_MAX_AGE_H:g}h]"
+        elif rstate == "finish_in_place":
+            roll_s = f" [FINISH_IN_PLACE {vm_age_h:.1f}h · ~{int(round(eta_rem_m or 0))}m left, no roll]"
+        else:
+            roll_s = ""
         h_val = str(a.get("health") or "").lower()
         h_note = str(a.get("health_note") or "").strip()
         health_s = ""

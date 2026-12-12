@@ -3120,6 +3120,13 @@ class ColabTopApp(App[None]):
                     if vm_born <= 0 and off and off.get("vm_born_at"):
                         vm_born = float(off["vm_born_at"])
                     vm_age_h = max(0.0, (now - vm_born) / 3600.0) if vm_born > 0 else 0.0
+                    eta_rem_m = (
+                        max(0.0, (float(rec["eta_at"]) - now) / 60.0)
+                        if isinstance(rec, dict) and rec.get("eta_at")
+                        else None
+                    )
+                    rot = cb.assess_vm_rotation(vm_age_h, eta_rem_m)
+                    rstate = rot["state"]
                     if off and (off.get("return_hold") or off.get("return_to")):
                         state_txt = Text("RETURN", style="bold #73daca")
                         if off.get("return_hold"):
@@ -3151,11 +3158,14 @@ class ColabTopApp(App[None]):
                         st_col = "bold #ff757f" if has_waiter else "bold #ffc777"
                         state_txt = Text("IDLE", style=st_col)
                         prog_txt = Text(f"idle {idle_m}m{' · yield!' if has_waiter else ''}", style=st_col)
-                    elif vm_age_h >= 12.0:
+                    elif rstate == "roll_now":
                         state_txt = Text("ROLL12h", style="bold #ff757f")
                         prog_txt = mini_progress_text(rec, now)
-                    elif vm_age_h >= 10.0:
-                        state_txt = Text("ROLL10h", style="bold #ffc777")
+                    elif rstate == "roll_due":
+                        state_txt = Text("ROLL11h", style="bold #ff9e64")
+                        prog_txt = mini_progress_text(rec, now)
+                    elif rstate == "remind":
+                        state_txt = Text("AGE10h", style="bold #ffc777")
                         prog_txt = mini_progress_text(rec, now)
                     elif str(rec.get("health") or "").lower() == "warn":
                         state_txt = Text("WARN", style="bold #ffc777")
@@ -3471,12 +3481,23 @@ class ColabTopApp(App[None]):
                 out.append(" · FINAL", style="bold #7dcfff")
 
         if vm_age_h > 0:
-            if vm_age_h >= 12.0:
+            eta_rem_m = (
+                max(0.0, (float(active_rec["eta_at"]) - now) / 60.0)
+                if isinstance(active_rec, dict) and active_rec.get("eta_at")
+                else None
+            )
+            rot = cb.assess_vm_rotation(vm_age_h, eta_rem_m)
+            rstate = rot["state"]
+            if rstate == "roll_now":
                 out.append(f"  [⚠ VM {vm_age_h:.1f}h ≥12h PayG! ROLL NOW!]", style="bold #ff757f")
-            elif vm_age_h >= 10.0:
-                out.append(f"  [⚠ VM {vm_age_h:.1f}h ≥10h · ROLL_DUE!]", style="bold #ffc777")
+            elif rstate == "roll_due":
+                out.append(f"  [⚠ VM {vm_age_h:.1f}h ≥11h · ROLL_DUE!]", style="bold #ff9e64")
+            elif rstate == "remind":
+                out.append(f"  [VM {vm_age_h:.1f}h ≥10h · remind only, roll @11h]", style="#ffc777")
+            elif rstate == "finish_in_place":
+                out.append(f"  [VM {vm_age_h:.1f}h · ~{int(round(eta_rem_m or 0))}m left, finish in place]", style="#9ece6a")
             else:
-                out.append(f"  [VM {vm_age_h:.1f}h/10h]", style="#565f89")
+                out.append(f"  [VM {vm_age_h:.1f}h/11h]", style="#565f89")
 
         line2_parts: list[tuple[str, str]] = []
         dst = str(sd.get("dst") or "").strip() if sd else ""

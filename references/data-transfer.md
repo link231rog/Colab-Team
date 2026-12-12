@@ -76,7 +76,7 @@ hf buckets sync hf://buckets/<org_or_user>/<bucket>/<owner>/<task>/outputs ./out
 
 ## 3. Direct VM-to-VM Pre-Warm (`colab-sync sync-vm`)
 
-When rotating VMs at `>=10h` (or overlapping an active replacement GPU via `colab-grab <task> --roll-from <old_sess>` — including **cross-account** VMs), pull unique task artifacts (`runs/`, `assets/`, `code/`) **directly from Old VM's HTTPS Runtime Proxy onto New VM** — zero Mac bandwidth relay, zero GPU overhead, and zero SSH `429` on Old VM:
+When rotating VMs at `>=11h` (when remaining `ETA` won't finish before `12h`, via `colab-grab <task> --roll-from <old_sess>` — including **cross-account** VMs), pull unique task artifacts (`runs/`, `assets/`, `code/`) **directly from Old VM's HTTPS Runtime Proxy onto New VM** — zero Mac bandwidth relay, zero GPU overhead, and zero SSH `429` on Old VM:
 
 ```bash
 # Dry-run crawl via Old VM REST + check New VM disk headroom (auto-resolves per-VM accounts)
