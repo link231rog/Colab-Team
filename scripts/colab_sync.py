@@ -2498,16 +2498,92 @@ if rc == 0:
                 "temp_c": _safe_float(parts[6]),
             }})
 
-# 2. Top processes
+# 2. Top processes & execution provenance (full cmdlines + CLI flags + git SHA)
 procs = []
-rc, out, _ = _run(["ps", "-eo", "pid,pcpu,pmem,etime,cmd", "--sort=-pcpu"])
+job_cmdlines = []
+cli_args = {{}}
+
+def _parse_cli_scalar(v):
+    s = str(v).strip().strip("'\\\"")
+    low = s.lower()
+    if low == "true":
+        return True
+    if low == "false":
+        return False
+    fv = _safe_float(s)
+    if fv is not None:
+        return int(fv) if float(int(fv)) == fv and "." not in s and "e" not in low else fv
+    return s
+
+def _extract_cli_args(cmd_str):
+    import shlex as _shlex
+    try:
+        toks = _shlex.split(cmd_str)
+    except Exception:
+        toks = cmd_str.split()
+    out = {{}}
+    i = 0
+    while i < len(toks):
+        t = toks[i]
+        if t.startswith("--") and len(t) > 2:
+            body = t[2:]
+            if "=" in body:
+                k, v = body.split("=", 1)
+                nk = k.strip().lower().replace("-", "_")
+                if nk:
+                    out[nk] = _parse_cli_scalar(v)
+            elif body.startswith("no-") or body.startswith("no_"):
+                nk = body[3:].strip().lower().replace("-", "_")
+                if nk:
+                    out[nk] = False
+                out[body.strip().lower().replace("-", "_")] = True
+            else:
+                nk = body.strip().lower().replace("-", "_")
+                if i + 1 < len(toks) and not toks[i + 1].startswith("-"):
+                    out[nk] = _parse_cli_scalar(toks[i + 1])
+                    i += 1
+                else:
+                    out[nk] = True
+        elif len(t) == 2 and t.startswith("-") and t[1].isalpha():
+            nk = t[1].lower()
+            if i + 1 < len(toks) and not toks[i + 1].startswith("-"):
+                out[nk] = _parse_cli_scalar(toks[i + 1])
+                i += 1
+        i += 1
+    return out
+
+rc, out, _ = _run(["ps", "-eo", "pid,pcpu,pmem,etime,args", "--sort=-pcpu"])
 if rc == 0:
     for ln in out.splitlines()[1:]:
         if "INSPECT_JSON:" in ln or "ps -eo pid,pcpu" in ln:
             continue
-        procs.append(_trunc(ln, 140))
-        if len(procs) >= 8:
-            break
+        if len(procs) < 8:
+            procs.append(_trunc(ln, 140))
+        low_ln = ln.lower()
+        if any(skip in low_ln for skip in ("watch_sync", "sshd", "jupyter-server", "colab-cli", "tail -f")):
+            continue
+        parts = ln.strip().split(None, 4)
+        if len(parts) == 5:
+            cmd_full = parts[4].strip()
+            if any(tok in cmd_full.lower() for tok in ("python", "bash", "sh ", "torchrun", "accelerate", "vllm", "sglang", "uv ")):
+                if len(job_cmdlines) < 4:
+                    job_cmdlines.append({{"pid": parts[0], "etime": parts[3], "cmd": _trunc(cmd_full, 500)}})
+                    for ck, cv in _extract_cli_args(cmd_full).items():
+                        cli_args.setdefault(ck, cv)
+
+git_info = {{}}
+rc_g, out_g, _ = _run(["git", "-C", str(REMOTE_DIR), "rev-parse", "--short", "HEAD"], timeout=3)
+if rc_g == 0 and out_g.strip():
+    git_info["head"] = out_g.strip()
+    rc_s, out_s, _ = _run(["git", "-C", str(REMOTE_DIR), "status", "--porcelain"], timeout=3)
+    if rc_s == 0:
+        git_info["dirty_files"] = len([x for x in out_s.splitlines() if x.strip()])
+
+provenance = {{
+    "job_cmdlines": job_cmdlines,
+    "cli_args": cli_args,
+    "git": git_info,
+}}
 
 # 3. Disk usage
 disk = {{}}
@@ -2616,6 +2692,7 @@ for ap_cand in (REMOTE_DIR / "data_audit.json", REMOTE_DIR / "logs" / "data_audi
                 rep = ao.get("report") if isinstance(ao.get("report"), dict) else ao
                 tk_c = rep.get("tokenizer_check") if isinstance(rep.get("tokenizer_check"), dict) else {{}}
                 ftl = tk_c.get("full_tok_len") if isinstance(tk_c.get("full_tok_len"), dict) else {{}}
+                gl_c = rep.get("group_len") if isinstance(rep.get("group_len"), dict) else {{}}
                 data_audit = {{
                     "found": True,
                     "path": str(ap_cand),
@@ -2623,6 +2700,8 @@ for ap_cand in (REMOTE_DIR / "data_audit.json", REMOTE_DIR / "logs" / "data_audi
                     "summary": _trunc(ev.get("summary") or "", 120),
                     "rows_checked": int(rep.get("rows_checked") or 0),
                     "tok_len_p95": int(ftl.get("p95") or 0),
+                    "group_field": str(gl_c.get("field") or ""),
+                    "group_length_ratio": float(gl_c.get("max_mean_ratio") or 0.0),
                     "fail_count": sum(1 for f in (ev.get("findings") or []) if isinstance(f, dict) and f.get("severity") == "fail"),
                     "warn_count": sum(1 for f in (ev.get("findings") or []) if isinstance(f, dict) and f.get("severity") == "warn"),
                 }}
@@ -2643,7 +2722,7 @@ SETUP_FILENAMES = (
     "training_args.json", "train_config.json", "run_config.json", "args.json",
     "adapter_config.json", "trainer_state.json", "config.yaml", "hparams.yaml", "train_config.yaml",
 )
-setup_cfg = {{"found": False, "files": [], "values": {{}}}}
+setup_cfg = {{"found": False, "files": [], "values": {{}}, "all_values": {{}}}}
 
 def _parse_simple_yaml(text):
     out = {{}}
@@ -2668,15 +2747,19 @@ def _parse_simple_yaml(text):
             out[k] = fv if fv is not None else v
     return out
 
-def _collect_setup_dict(obj, depth=0):
+def _collect_setup_dict(obj, depth=0, overwrite=False):
     if depth > 2 or not isinstance(obj, dict):
         return
     for k, v in obj.items():
         lk = str(k).lower()
-        if lk in SETUP_KEYS and lk not in setup_cfg["values"] and not isinstance(v, dict):
+        nk = lk.replace("-", "_")
+        if not isinstance(v, (dict, list)):
+            if (overwrite or nk not in setup_cfg["all_values"]) and len(setup_cfg["all_values"]) < 120:
+                setup_cfg["all_values"][nk] = v
+        if lk in SETUP_KEYS and (overwrite or lk not in setup_cfg["values"]) and not isinstance(v, dict):
             setup_cfg["values"][lk] = v
         elif isinstance(v, dict):
-            _collect_setup_dict(v, depth + 1)
+            _collect_setup_dict(v, depth + 1, overwrite=overwrite)
 
 cfg_cands = []
 for fn in SETUP_FILENAMES:
@@ -2697,13 +2780,13 @@ for cp in cfg_cands[:6]:
         else:
             parsed_c = json.loads(raw_c)
         if isinstance(parsed_c, dict):
-            before_n = len(setup_cfg["values"])
+            before_n = len(setup_cfg["values"]) + len(setup_cfg["all_values"])
             _collect_setup_dict(parsed_c)
-            if len(setup_cfg["values"]) > before_n:
+            if (len(setup_cfg["values"]) + len(setup_cfg["all_values"])) > before_n:
                 setup_cfg["files"].append(str(cp))
     except Exception:
         pass
-if setup_cfg["values"]:
+if setup_cfg["values"] or setup_cfg["all_values"]:
     setup_cfg["found"] = True
 
 # 6. Locate & parse log file
@@ -2775,21 +2858,159 @@ def _norm_metric_key(k):
             return tail
     return k2
 
-log_info = {{"found": False, "metrics": {{}}, "errors": {{}}, "tail": []}}
+log_info = {{"found": False, "metrics": {{}}, "errors": {{}}, "tail": [], "head": []}}
+pace_info = {{}}
 log_file = _find_log()
 if log_file is not None:
     st = log_file.stat()
     size = st.st_size
     max_read = 512 * 1024
+    head_lines = []
     with log_file.open("rb") as fh:
         if size > max_read:
+            head_raw = fh.read(32 * 1024).decode("utf-8", errors="ignore")
+            head_lines = head_raw.splitlines()
             fh.seek(size - max_read)
-        raw_txt = fh.read().decode("utf-8", errors="ignore")
+            raw_txt = fh.read().decode("utf-8", errors="ignore")
+        else:
+            raw_txt = fh.read().decode("utf-8", errors="ignore")
     lines = raw_txt.splitlines()
+    all_scan_lines = (head_lines + lines) if head_lines else lines
+
+    # Extract RESOLVED_CONFIG / EFFECTIVE_CONFIG JSON line from log head if present
+    RESOLVED_CFG_RE = re.compile(r"(?:RESOLVED_CONFIG|EFFECTIVE_CONFIG|RUN_CONFIG)\\s*[:=]\\s*(\\{{.*\\}})")
+    for hln in all_scan_lines[:120]:
+        rm = RESOLVED_CFG_RE.search(hln)
+        if rm:
+            try:
+                rcfg = json.loads(rm.group(1))
+                if isinstance(rcfg, dict):
+                    _collect_setup_dict(rcfg, overwrite=True)
+                    setup_cfg["found"] = True
+                    if "log:RESOLVED_CONFIG" not in setup_cfg["files"]:
+                        setup_cfg["files"].insert(0, "log:RESOLVED_CONFIG")
+            except Exception:
+                pass
+
     err_counts = {{"oom": 0, "cuda_error": 0, "traceback": 0, "killed": 0, "nonfinite_lines": 0}}
     err_samples = []
     series = {{}}
     nonfinite_keys = set()
+
+    # Universal pace, boundary transition, work-per-item & projected stage ETA parser
+    BOUNDARY_KV_RE = re.compile(r"(?<![A-Za-z0-9_])(stage|subset|dataset|benchmark|split)\\s*[:=]\\s*([A-Za-z0-9_./-]{{2,40}})", re.IGNORECASE)
+    BOUNDARY_HDR_RE = re.compile(r"^(?:===|---)\\s*([A-Za-z0-9_ .:/()-]{{2,48}}?)\\s*(?:===|---)$")
+    PROG_RE = re.compile(r"(?<![A-Za-z0-9_])(chunk|step|epoch|batch|item|sample|shard|task)\\s*#?\\s*(\\d+)\\s*/\\s*(\\d+)", re.IGNORECASE)
+    DUR_RE = re.compile(r"(?:took|elapsed|duration|dt|time|sec/chunk|chunk_time|unit_time)\\s*[:=]?\\s*(\\d+(?:\\.\\d+)?)\\s*(h|hr|hrs|hour|hours|m|min|mins|s|sec|secs)\\b", re.IGNORECASE)
+    PER_IT_RE = re.compile(r"(\\d+(?:\\.\\d+)?)\\s*(s/it|s/step|s/chunk|sec/it|sec/chunk|min/chunk|m/chunk|h/chunk)", re.IGNORECASE)
+    RATE_RE = re.compile(r"(\\d+(?:\\.\\d+)?)\\s*(it/s|step/s|steps/s|items/s|tok/s|q/s|queries/s)", re.IGNORECASE)
+    WPI_RE = re.compile(r"(?:queries/item|calls/item|work_per_item|q_per_item)\\s*[:=]\\s*(\\d+(?:\\.\\d+)?)", re.IGNORECASE)
+    Q_CNT_RE = re.compile(r"(?:queries|calls|requests)\\s*[:=]?\\s*(\\d+)|(\\d+)\\s*(?:queries|calls)\\b", re.IGNORECASE)
+    I_CNT_RE = re.compile(r"(?:items|examples|questions|prompts)\\s*[:=]?\\s*(\\d+)|(\\d+)\\s*(?:items|examples|questions)\\b", re.IGNORECASE)
+    TS_RE = re.compile(r"(?:(\\d{{4}}-\\d{{2}}-\\d{{2}})[T ])?(\\d{{2}}):(\\d{{2}}):(\\d{{2}})")
+
+    def _to_sec(val_f, unit_s):
+        u = unit_s.lower()
+        if u.startswith("h"):
+            return val_f * 3600.0
+        if u.startswith("m"):
+            return val_f * 60.0
+        return val_f
+
+    def _line_ts_sec(ln_s):
+        tm = TS_RE.search(ln_s[:40])
+        if not tm:
+            return None
+        hh, mm, ss = int(tm.group(2)), int(tm.group(3)), int(tm.group(4))
+        if hh > 23 or mm > 59 or ss > 59:
+            return None
+        return hh * 3600 + mm * 60 + ss
+
+    boundaries = []
+    unit_sec_samples = []
+    cur_stage_unit_sec = []
+    rate_samples = []
+    work_per_item_samples = []
+    latest_prog = None
+    last_prog_ts = None
+
+    for pln in all_scan_lines:
+        bm = BOUNDARY_KV_RE.search(pln)
+        if bm:
+            lbl = f"{{bm.group(1).lower()}}={{bm.group(2)}}"
+            if not boundaries or boundaries[-1] != lbl:
+                if len(boundaries) < 12:
+                    boundaries.append(lbl)
+                cur_stage_unit_sec = []
+                last_prog_ts = None
+        else:
+            hm = BOUNDARY_HDR_RE.match(pln.strip())
+            if hm:
+                lbl = _trunc(hm.group(1), 40)
+                if not boundaries or boundaries[-1] != lbl:
+                    if len(boundaries) < 12:
+                        boundaries.append(lbl)
+                    cur_stage_unit_sec = []
+                    last_prog_ts = None
+
+        pm = PROG_RE.search(pln)
+        cur_prog = None
+        if pm:
+            u_name = pm.group(1).lower()
+            d_v = int(pm.group(2))
+            t_v = int(pm.group(3))
+            if t_v >= 2 and 0 <= d_v <= t_v:
+                cur_prog = (u_name, d_v, t_v)
+                latest_prog = cur_prog
+                lts = _line_ts_sec(pln)
+                if lts is not None and last_prog_ts is not None:
+                    pu, pd, pt, pts = last_prog_ts
+                    if pu == u_name and pt == t_v and d_v > pd:
+                        dt_s = lts - pts
+                        if dt_s < -43200:
+                            dt_s += 86400
+                        if 0 < dt_s < 86400:
+                            u_dt = dt_s / float(d_v - pd)
+                            unit_sec_samples.append(u_dt)
+                            cur_stage_unit_sec.append(u_dt)
+                if lts is not None:
+                    last_prog_ts = (u_name, d_v, t_v, lts)
+
+        dm = DUR_RE.search(pln)
+        if dm and cur_prog is not None:
+            dv = _safe_float(dm.group(1))
+            if dv is not None and dv > 0:
+                u_dt = _to_sec(dv, dm.group(2))
+                unit_sec_samples.append(u_dt)
+                cur_stage_unit_sec.append(u_dt)
+        else:
+            pim = PER_IT_RE.search(pln)
+            if pim:
+                dv = _safe_float(pim.group(1))
+                if dv is not None and dv > 0:
+                    u_dt = _to_sec(dv, pim.group(2).split("/", 1)[0])
+                    unit_sec_samples.append(u_dt)
+                    cur_stage_unit_sec.append(u_dt)
+
+        rm = RATE_RE.search(pln)
+        if rm:
+            rv = _safe_float(rm.group(1))
+            if rv is not None and rv > 0:
+                rate_samples.append(rv)
+
+        wm = WPI_RE.search(pln)
+        if wm:
+            wv = _safe_float(wm.group(1))
+            if wv is not None and wv > 0:
+                work_per_item_samples.append(wv)
+        else:
+            qm = Q_CNT_RE.search(pln)
+            im = I_CNT_RE.search(pln)
+            if qm and im:
+                qv = _safe_float(qm.group(1) or qm.group(2))
+                iv = _safe_float(im.group(1) or im.group(2))
+                if qv is not None and iv is not None and iv > 0 and qv > 0:
+                    work_per_item_samples.append(qv / iv)
 
     def _record_metric(k, raw_val):
         nk = _norm_metric_key(k)
@@ -2866,11 +3087,64 @@ if log_file is not None:
                 "last": None, "recent": [], "has_nonfinite": True,
             }}
 
+    # Summarize universal pace & stage ETA projection
+    def _med(xs):
+        if not xs:
+            return None
+        s = sorted(xs)
+        return s[len(s) // 2]
+
+    for rk_s in ("step_s", "steps_per_sec", "tok_s", "tokens_per_sec"):
+        if not rate_samples and rk_s in series and len(series[rk_s]) >= 2:
+            rate_samples = [v for v in series[rk_s] if v > 0]
+            break
+
+    unit_sec_first = _med(unit_sec_samples[: max(1, min(3, len(unit_sec_samples) - 1))]) if len(unit_sec_samples) >= 2 else None
+    recent_pool = cur_stage_unit_sec if cur_stage_unit_sec else unit_sec_samples
+    unit_sec_recent = _med(recent_pool[-3:]) if recent_pool else None
+    rate_first = _med(rate_samples[:3]) if len(rate_samples) >= 4 else None
+    rate_recent = _med(rate_samples[-3:]) if len(rate_samples) >= 4 else None
+
+    rate_drop_ratio = None
+    pace_detail = ""
+    if unit_sec_first and unit_sec_recent and unit_sec_first > 0 and len(unit_sec_samples) >= 2:
+        rate_drop_ratio = round(unit_sec_recent / unit_sec_first, 2)
+        pace_detail = f"unit_sec {{unit_sec_first:.1f}}s -> {{unit_sec_recent:.1f}}s"
+    elif rate_first and rate_recent and rate_recent > 0:
+        rate_drop_ratio = round(rate_first / rate_recent, 2)
+        pace_detail = f"rate {{rate_first:.3g}} -> {{rate_recent:.3g}}"
+
+    proj_eta_h = None
+    proj_total_h = None
+    prog_obj = None
+    if latest_prog is not None:
+        u_name, d_v, t_v = latest_prog
+        prog_obj = {{"unit": u_name, "done": d_v, "total": t_v, "pct": round(d_v / t_v * 100.0, 1) if t_v else 0.0}}
+        if unit_sec_recent and unit_sec_recent > 0:
+            rem_u = max(0, t_v - d_v)
+            proj_eta_h = round(rem_u * unit_sec_recent / 3600.0, 2)
+            proj_total_h = round(t_v * unit_sec_recent / 3600.0, 2)
+
+    pace_info = {{
+        "boundaries": boundaries,
+        "progress": prog_obj,
+        "unit_sec_first": round(unit_sec_first, 2) if unit_sec_first is not None else None,
+        "unit_sec_recent": round(unit_sec_recent, 2) if unit_sec_recent is not None else None,
+        "unit_sec_count": len(unit_sec_samples),
+        "rate_drop_ratio": rate_drop_ratio,
+        "pace_detail": pace_detail,
+        "projected_stage_eta_h": proj_eta_h,
+        "projected_stage_total_h": proj_total_h,
+        "work_per_item": round(work_per_item_samples[-1], 2) if work_per_item_samples else None,
+    }}
+
+    head_nonempty = [_trunc(x, 160) for x in all_scan_lines if x.strip()][:12]
     log_info = {{
         "found": True,
         "path": str(log_file),
         "size_bytes": size,
         "age_min": round(max(0.0, (NOW - st.st_mtime) / 60.0), 1),
+        "head": head_nonempty,
         "tail": [_trunc(x, 200) for x in lines[-CFG["tail_lines"]:]],
         "errors": err_counts,
         "error_samples": err_samples,
@@ -3189,11 +3463,13 @@ report = {{
     "remote_dir": str(REMOTE_DIR),
     "gpus": gpus,
     "procs": procs,
+    "provenance": provenance,
     "disk": disk,
     "sync": sync_info,
     "spec": spec,
     "data_audit": data_audit,
     "setup": setup_cfg,
+    "pace": pace_info,
     "log": log_info,
     "artifacts": artifacts,
 }}
@@ -3418,6 +3694,91 @@ def evaluate_inspect_report(
         if isinstance(msl, (int, float)) and tok_p95 > 0 and float(msl) < tok_p95:
             add("warn", "setup", "setup_max_seq_too_short", f"config max_seq_length={int(msl)} < dataset p95={tok_p95} tokens")
 
+    # Config reconciliation: diff patrol_spec.json `expected_config` against observed runtime config / CLI args
+    exp_cfg = spec.get("expected_config") if isinstance(spec.get("expected_config"), dict) else {}
+    if exp_cfg:
+        def _cfg_equal(obs_v: Any, exp_v: Any) -> bool:
+            if isinstance(exp_v, bool) or isinstance(obs_v, bool):
+                if isinstance(obs_v, bool) and isinstance(exp_v, bool):
+                    return obs_v is exp_v
+                if isinstance(obs_v, str) and obs_v.strip().lower() in ("true", "false"):
+                    return (obs_v.strip().lower() == "true") is bool(exp_v)
+                return False
+            if isinstance(exp_v, (int, float)) and isinstance(obs_v, (int, float)):
+                return abs(float(obs_v) - float(exp_v)) <= max(1e-9, abs(float(exp_v)) * 1e-6)
+            return str(obs_v).strip().lower() == str(exp_v).strip().lower()
+
+        prov_obj = report.get("provenance") if isinstance(report.get("provenance"), dict) else {}
+        cli_map = prov_obj.get("cli_args") if isinstance(prov_obj.get("cli_args"), dict) else {}
+        all_sv = setup_obj.get("all_values") if isinstance(setup_obj.get("all_values"), dict) else {}
+        observed_cfg: dict[str, Any] = {}
+        for src_d in (cli_map, svals, all_sv):
+            for ck, cv in src_d.items():
+                observed_cfg[str(ck).lower().replace("-", "_")] = cv
+        for ek, ev_expected in exp_cfg.items():
+            nk = str(ek).lower().replace("-", "_")
+            if nk in observed_cfg:
+                obs_v = observed_cfg[nk]
+                if not _cfg_equal(obs_v, ev_expected):
+                    add(
+                        "abort",
+                        "setup",
+                        "config_spec_mismatch",
+                        f"config drift: {ek}={obs_v!r} != expected {ev_expected!r}",
+                    )
+            elif spec.get("strict_expected_config"):
+                add("warn", "setup", "config_spec_missing", f"expected config key {ek!r} not observed in runtime config or cmdline")
+
+    # Universal pace / unit-work / regime-shift physics gates (catches silent 10x work bloat & subset cliffs even at GPU 100%)
+    pace = report.get("pace") if isinstance(report.get("pace"), dict) else {}
+    if pace:
+        prog = pace.get("progress") if isinstance(pace.get("progress"), dict) else {}
+        p_unit = str(prog.get("unit") or "unit")
+        p_done = prog.get("done")
+        p_tot = prog.get("total")
+        prog_s = f" ({p_done}/{p_tot} {p_unit})" if (p_done is not None and p_tot is not None) else ""
+
+        exp_eta_h = spec.get("expected_stage_eta_h")
+        warn_eta_h = float(spec.get("max_stage_eta_h") or (float(exp_eta_h) * 2.5 if exp_eta_h else 12.0))
+        abort_eta_h = float(spec.get("abort_stage_eta_h") or (float(exp_eta_h) * 4.0 if exp_eta_h else 24.0))
+        proj_eta_h = pace.get("projected_stage_eta_h")
+        if isinstance(proj_eta_h, (int, float)) and proj_eta_h > 0:
+            if proj_eta_h > abort_eta_h:
+                add(
+                    "abort",
+                    "pace",
+                    "stage_eta_exceeded",
+                    f"projected stage ETA={proj_eta_h:.1f}h > {abort_eta_h:.1f}h{prog_s} — audit config & work/item via --packet!",
+                )
+            elif proj_eta_h > warn_eta_h:
+                add(
+                    "warn",
+                    "pace",
+                    "stage_eta_high",
+                    f"projected stage ETA={proj_eta_h:.1f}h > {warn_eta_h:.1f}h{prog_s} — run --packet red-team audit",
+                )
+
+        drop_ratio = pace.get("rate_drop_ratio")
+        cliff_thr = float(spec.get("max_rate_drop_ratio") or 3.0)
+        if isinstance(drop_ratio, (int, float)) and drop_ratio >= cliff_thr:
+            pdet = f" ({pace.get('pace_detail')})" if pace.get("pace_detail") else ""
+            add(
+                "warn",
+                "pace",
+                "throughput_cliff",
+                f"throughput dropped {drop_ratio:.1f}x{pdet} — possible stage/subset regime shift; run --packet audit",
+            )
+
+        wpi = pace.get("work_per_item")
+        max_wpi = spec.get("max_work_per_item")
+        if isinstance(wpi, (int, float)) and max_wpi is not None and float(wpi) > float(max_wpi):
+            add(
+                "abort",
+                "pace",
+                "work_per_item_exceeded",
+                f"work_per_item={float(wpi):.1f} > max_work_per_item={float(max_wpi):.1f} — check sampling/CLI defaults!",
+            )
+
     if log.get("found") and log_age > 15.0 and gpu_util < 5.0:
         add("warn", "runtime", "log_stalled", f"Log stale {log_age:.0f}m with GPU idle ({gpu_util:.0f}%)")
 
@@ -3533,7 +3894,7 @@ def evaluate_inspect_report(
     elif warns:
         health = "warn"
         cats = {f["category"] for f in warns}
-        if "data" in cats or "metric" in cats or "setup" in cats:
+        if "data" in cats or "metric" in cats or "setup" in cats or "pace" in cats:
             rec = "STOP_OR_ESCALATE"
         elif "runtime" in cats and gpus and vram_pct < 65.0 and gpu_util > 5.0:
             rec = "HOT_TUNE_RESUME"
@@ -3642,6 +4003,25 @@ def format_inspect_report(
         if sbits:
             lines.append("Setup: " + " | ".join(sbits[:8]))
 
+    pace = report.get("pace") or {}
+    if pace and (verbose or "pace" in fcats):
+        pbits = []
+        prog = pace.get("progress") if isinstance(pace.get("progress"), dict) else {}
+        if prog:
+            pbits.append(f"{prog.get('unit','unit')}={prog.get('done')}/{prog.get('total')} ({prog.get('pct')}%)")
+        if pace.get("unit_sec_recent") is not None:
+            pbits.append(f"unit_sec={pace['unit_sec_recent']}s")
+        if pace.get("rate_drop_ratio") is not None:
+            pbits.append(f"drop={pace['rate_drop_ratio']}x")
+        if pace.get("projected_stage_eta_h") is not None:
+            pbits.append(f"proj_eta={pace['projected_stage_eta_h']}h")
+        if pace.get("work_per_item") is not None:
+            pbits.append(f"work/item={pace['work_per_item']}")
+        if pace.get("boundaries"):
+            pbits.append("stages=" + "->".join(str(b) for b in pace["boundaries"][-4:]))
+        if pbits:
+            lines.append("Pace: " + " | ".join(pbits))
+
     log = report.get("log") or {}
     if log.get("found"):
         if verbose or any(int(v or 0) > 0 for v in (log.get("errors") or {}).values()):
@@ -3708,6 +4088,139 @@ def format_inspect_report(
         lines.append(
             f"Board update: colab-board progress {tgt_task} --health {evaluation['health']} --health-note {note_q}"
         )
+    return "\n".join(lines)
+
+
+def format_inspect_packet(
+    report: dict[str, Any],
+    evaluation: dict[str, Any],
+    *,
+    session: str,
+    task_id: str = "",
+    spec_file_path: str = "",
+    spec_file_excerpt: str = "",
+) -> str:
+    """Format a compact First-Unit Adversarial Audit Evidence Packet (5 raw artifacts + red-team prompt)."""
+    health = str(evaluation.get("health") or "ok").upper()
+    rec = str(evaluation.get("recommended_decision") or "KEEP")
+    lines = [
+        f"# FIRST-UNIT AUDIT PACKET [{session}]" + (f" (task={task_id})" if task_id else ""),
+        f"UTC: {report.get('utc_time', '?')} | Mechanical Health: {health} | Rec: {rec} | Dir: {report.get('remote_dir', '?')}",
+        "",
+        "## 1. Execution Provenance (Actual Runtime vs Intended Spec)",
+    ]
+    prov = report.get("provenance") if isinstance(report.get("provenance"), dict) else {}
+    git_i = prov.get("git") if isinstance(prov.get("git"), dict) else {}
+    if git_i.get("head"):
+        lines.append(f"- Git: HEAD={git_i['head']} (dirty_files={git_i.get('dirty_files', 0)})")
+    cmds = prov.get("job_cmdlines") or []
+    if cmds:
+        for c in cmds[:3]:
+            lines.append(f"- Active CMD [pid={c.get('pid')} etime={c.get('etime')}]: `{c.get('cmd')}`")
+    else:
+        lines.append("- Active CMD: (none detected)")
+
+    setup_obj = report.get("setup") if isinstance(report.get("setup"), dict) else {}
+    all_sv = setup_obj.get("all_values") if isinstance(setup_obj.get("all_values"), dict) else {}
+    sv = setup_obj.get("values") if isinstance(setup_obj.get("values"), dict) else {}
+    merged_cfg = dict(all_sv)
+    merged_cfg.update(sv)
+    if merged_cfg:
+        cfg_pairs = [f"{k}={merged_cfg[k]!r}" for k in sorted(merged_cfg.keys())[:24]]
+        lines.append(f"- Resolved Config ({', '.join(setup_obj.get('files') or [])}): " + ", ".join(cfg_pairs))
+    elif prov.get("cli_args"):
+        cli_pairs = [f"{k}={v!r}" for k, v in list(prov["cli_args"].items())[:20]]
+        lines.append("- Parsed CLI Args: " + ", ".join(cli_pairs))
+    else:
+        lines.append("- Resolved Config: (none found — verify log head below or emit RESOLVED_CONFIG: {...})")
+
+    if spec_file_excerpt:
+        lines.append(f"- Intended Spec ({spec_file_path}):")
+        lines.append("```")
+        lines.append(spec_file_excerpt.rstrip())
+        lines.append("```")
+
+    lines.append("")
+    lines.append("## 2. Work-Unit, Stage Boundaries & Projected Stage ETA")
+    pace = report.get("pace") if isinstance(report.get("pace"), dict) else {}
+    prog = pace.get("progress") if isinstance(pace.get("progress"), dict) else {}
+    lines.append(
+        "- Progress: "
+        + (f"{prog.get('done')}/{prog.get('total')} {prog.get('unit')} ({prog.get('pct')}%)" if prog else "(no X/Y progress parsed)")
+        + f" | Boundaries: {' -> '.join(pace.get('boundaries') or ['(none)'])}"
+    )
+    lines.append(
+        f"- Unit Pace: first={pace.get('unit_sec_first')}s recent={pace.get('unit_sec_recent')}s "
+        f"| drop={pace.get('rate_drop_ratio')}x | work/item={pace.get('work_per_item')} "
+        f"| proj_rem_eta={pace.get('projected_stage_eta_h')}h (proj_total={pace.get('projected_stage_total_h')}h)"
+    )
+
+    lines.append("")
+    lines.append("## 3. Pre-Flight Data Audit & Mechanical Findings")
+    da = report.get("data_audit") if isinstance(report.get("data_audit"), dict) else {}
+    if da.get("found"):
+        g_extra = f", group_cliff={da['group_length_ratio']:.1f}x ({da.get('group_field')})" if float(da.get("group_length_ratio") or 0) >= 1.5 else ""
+        lines.append(
+            f"- data_audit.json: {str(da.get('verdict') or '?').upper()} "
+            f"(rows={da.get('rows_checked', 0)}, tok_p95={da.get('tok_len_p95', 0)}{g_extra}) | {da.get('summary', '')}"
+        )
+    else:
+        lines.append("- data_audit.json: (missing)")
+
+    findings = evaluation.get("findings") or []
+    if findings:
+        for f in findings:
+            lines.append(f"- [{f['severity'].upper()}/{f['category']}] {f['message']}")
+    else:
+        lines.append("- Mechanical Findings: (none)")
+
+    lines.append("")
+    lines.append("## 4. Metrics & Log Head/Tail")
+    log = report.get("log") if isinstance(report.get("log"), dict) else {}
+    lmetrics = log.get("metrics") or {}
+    if lmetrics:
+        mb = [
+            f"{k}={m['first']:.4g}->{m['last']:.4g}(n={m['count']})"
+            for k, m in sorted(lmetrics.items())[:10]
+            if isinstance(m, dict) and m.get("first") is not None and m.get("last") is not None
+        ]
+        if mb:
+            lines.append("- Metrics: " + " | ".join(mb))
+    head = log.get("head") or []
+    if head:
+        lines.append("- Log Head:")
+        for ln in head[:6]:
+            lines.append(f"  | {ln}")
+    tail = log.get("tail") or []
+    if tail:
+        lines.append("- Log Tail:")
+        for ln in tail[-8:]:
+            lines.append(f"  | {ln}")
+
+    lines.append("")
+    lines.append("## 5. Raw Input -> Output Samples (Unedited)")
+    arts = report.get("artifacts") or []
+    any_samples = False
+    for a in arts[:3]:
+        aname = Path(str(a.get("path") or "?")).name
+        slist = (a.get("samples") or [])[:3]
+        if slist:
+            any_samples = True
+            lines.append(f"- Artifact `{aname}` (lines={a.get('total_lines', '?')}):")
+            for idx, sm in enumerate(slist, 1):
+                lines.append(f"  {idx}. {sm}")
+    if not any_samples:
+        lines.append("- (no artifact samples discovered yet)")
+
+    lines.extend([
+        "",
+        "## Adversarial Red-Team Audit Prompt (Fresh Read-Only Reviewer)",
+        "> Assume this run contains a silent bug that will invalidate the paper or waste 50+ CU. "
+        "Diff Section 1 (actual cmdline + resolved config) against the intended experiment YAML/spec; "
+        "back-calculate Section 2 (queries/items per unit x total units vs expected complexity & 12h VM budget); "
+        "inspect Section 5 raw samples for semantic, template, cache, or eval-parser defects. "
+        "Verdict MUST be `PASS` (prove why) or `STOP: <exact bug + evidence>`.",
+    ])
     return "\n".join(lines)
 
 
@@ -3853,8 +4366,36 @@ def cmd_inspect(args: argparse.Namespace) -> int:
         sp_out.parent.mkdir(parents=True, exist_ok=True)
         sp_out.write_text(json.dumps(payload_out, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
+    want_packet = bool(getattr(args, "packet", False))
+    packet_out = (getattr(args, "packet_out", "") or "").strip()
+    packet_text = ""
+    if want_packet or packet_out:
+        sf_path = (getattr(args, "spec_file", "") or "").strip()
+        sf_excerpt = ""
+        if sf_path:
+            sfp = Path(sf_path).expanduser()
+            if sfp.is_file():
+                raw_sf = sfp.read_text(encoding="utf-8", errors="ignore").splitlines()[:40]
+                sf_excerpt = "\n".join(raw_sf)[:2400]
+            else:
+                sf_excerpt = f"(spec file not found: {sfp})"
+        packet_text = format_inspect_packet(
+            report,
+            evaluation,
+            session=sess,
+            task_id=task_id,
+            spec_file_path=sf_path,
+            spec_file_excerpt=sf_excerpt,
+        )
+        if packet_out:
+            po = Path(packet_out).expanduser().resolve()
+            po.parent.mkdir(parents=True, exist_ok=True)
+            po.write_text(packet_text + "\n", encoding="utf-8")
+
     if args.json:
         print(json.dumps(payload_out, ensure_ascii=False, indent=2))
+    elif want_packet:
+        print(packet_text)
     else:
         print(format_inspect_report(report, evaluation, session=sess, task_id=task_id, verbose=bool(getattr(args, "verbose", False))))
     return 0
@@ -4140,6 +4681,22 @@ label_counts = collections.Counter()
 norm_prompts_train = set()
 samples = []
 
+GROUP_CANDS = ("dataset", "subset", "benchmark", "source", "task", "domain", "split", "category")
+group_req = str(CFG.get("group_by") or "auto").strip()
+gfield = ""
+if group_req.lower() not in ("", "none", "off", "false"):
+    if group_req.lower() == "auto":
+        for gc in GROUP_CANDS:
+            vals_g = [str(r.get(gc)).strip() for r in rows if gc in r and r.get(gc) is not None and str(r.get(gc)).strip()]
+            if n_ok > 0 and len(vals_g) >= max(5, int(0.8 * n_ok)):
+                uniq_g = set(vals_g)
+                if 2 <= len(uniq_g) <= 30:
+                    gfield = gc
+                    break
+    else:
+        gfield = group_req
+
+group_char_lens = collections.defaultdict(list)
 req_fields = [f for f in (mfield, pfield, tfield, lfield) if f]
 for idx, r in enumerate(rows):
     nonfinite_cnt += _count_nonfinite(r)
@@ -4174,6 +4731,10 @@ for idx, r in enumerate(rows):
                 prompt_orig_example[np_s] = _trunc(p_s, 90)
     if lfield and l_s:
         label_counts[l_s] += 1
+    if gfield and gfield in r and r.get(gfield) is not None:
+        gv = str(r.get(gfield)).strip()
+        if gv:
+            group_char_lens[gv].append(len(p_s) + len(t_s))
 
     sig_src = f"{np_s}\x1f{nt_s}" if (np_s or nt_s) else json.dumps(r, sort_keys=True, ensure_ascii=False, default=str)
     h = hashlib.sha256(sig_src.encode("utf-8", errors="ignore")).hexdigest()[:20]
@@ -4201,6 +4762,40 @@ conflict_samples = [
     {"prompt": prompt_orig_example.get(k, k[:80]), "distinct_targets": sorted(list(prompt_to_targets[k]))[:3]}
     for k in conflict_prompts[:3]
 ]
+
+group_len = {}
+if gfield and group_char_lens:
+    g_stats = {}
+    means_sig = []
+    for gk, glens in sorted(group_char_lens.items(), key=lambda kv: -len(kv[1]))[:20]:
+        if not glens:
+            continue
+        mean_v = round(sum(glens) / len(glens), 1)
+        g_stats[gk] = {
+            "count": len(glens),
+            "mean": mean_v,
+            "p50": _pctile(glens, 50),
+            "p95": _pctile(glens, 95),
+            "max": max(glens),
+        }
+        if len(glens) >= 5 and mean_v > 0:
+            means_sig.append((mean_v, gk))
+    ratio_v = 0.0
+    max_g = ""
+    min_g = ""
+    if len(means_sig) >= 2:
+        means_sig.sort()
+        min_v, min_g = means_sig[0]
+        max_v, max_g = means_sig[-1]
+        if min_v > 0:
+            ratio_v = round(max_v / min_v, 2)
+    group_len = {
+        "field": gfield,
+        "groups": g_stats,
+        "max_mean_ratio": ratio_v,
+        "longest_group": max_g,
+        "shortest_group": min_g,
+    }
 
 label_dist = {}
 if lfield and label_counts:
@@ -4350,6 +4945,7 @@ report = {
     "conflicting_samples": conflict_samples,
     "label_distribution": label_dist,
     "char_len": {"prompt": _len_summary(prompt_lens), "target": _len_summary(target_lens)},
+    "group_len": group_len,
     "eval_check": eval_check,
     "tokenizer_check": tok_check,
     "samples": samples,
@@ -4446,6 +5042,20 @@ def evaluate_data_audit(report: dict[str, Any]) -> dict[str, Any]:
         elif ln >= 20 and ltop1 >= 0.95:
             add("warn", "data.extreme_imbalance", f"label '{lf}' top-1 value covers {ltop1 * 100:.1f}% of rows")
 
+    gl = report.get("group_len") if isinstance(report.get("group_len"), dict) else {}
+    if gl and float(gl.get("max_mean_ratio") or 0.0) >= 3.0:
+        ratio = float(gl["max_mean_ratio"])
+        lg = str(gl.get("longest_group") or "?")
+        sg = str(gl.get("shortest_group") or "?")
+        gmap = gl.get("groups") if isinstance(gl.get("groups"), dict) else {}
+        lmean = gmap.get(lg, {}).get("mean", "?")
+        smean = gmap.get(sg, {}).get("mean", "?")
+        add(
+            "warn",
+            "data.group_length_cliff",
+            f"subset length cliff {ratio:.1f}x by '{gl.get('field')}' ({lg} mean={lmean} vs {sg} mean={smean}) — do NOT extrapolate ETA from short subset; audit first unit of '{lg}'",
+        )
+
     evc = report.get("eval_check") if isinstance(report.get("eval_check"), dict) else {}
     if evc.get("enabled"):
         erows = int(evc.get("rows_checked") or 0)
@@ -4533,6 +5143,14 @@ def format_data_audit_report(report: dict[str, Any], evaluation: dict[str, Any],
             f"CharLen: prompt(p50={pl.get('p50',0)},p95={pl.get('p95',0)},max={pl.get('max',0)}) | "
             f"target(p50={tl.get('p50',0)},p95={tl.get('p95',0)},max={tl.get('max',0)})"
         )
+    gl = report.get("group_len") or {}
+    if gl and gl.get("groups"):
+        gbits = [
+            f"{gk}(n={gs.get('count',0)},mean={gs.get('mean',0)},p95={gs.get('p95',0)})"
+            for gk, gs in list(gl["groups"].items())[:5]
+        ]
+        ratio_s = f" | ratio={gl.get('max_mean_ratio', 0)}x" if gl.get("max_mean_ratio") else ""
+        lines.append(f"GroupLen ({gl.get('field')}): " + ", ".join(gbits) + ratio_s)
     ld = report.get("label_distribution") or {}
     if ld:
         top_s = ", ".join(f"{k}:{c}" for k, c in (ld.get("top_values") or [])[:5])
@@ -4589,6 +5207,7 @@ def cmd_audit_data(args: argparse.Namespace) -> int:
         "prompt_field": args.prompt_field or "",
         "target_field": args.target_field or "",
         "label_field": args.label_field or "",
+        "group_by": args.group_by,
         "tokenizer": args.tokenizer or "",
         "max_seq_len": int(args.max_seq_len or 0),
         "max_rows": int(args.max_rows),
@@ -4865,6 +5484,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_ins.add_argument("--allow-team", action="store_true", help="Allow inspecting a teammate session on shared boards")
     p_ins.add_argument("--update-board", action="store_true", help="Write evaluated health & summary directly into board.json active task")
     p_ins.add_argument("--save-report", default="", help="Optional local path to save structured inspect JSON for audit trail")
+    p_ins.add_argument("--packet", action="store_true", help="Emit First-Unit Adversarial Audit Evidence Packet (5 raw artifacts + red-team prompt)")
+    p_ins.add_argument("--packet-out", default="", help="Optional local path to save the Evidence Packet markdown")
+    p_ins.add_argument("--spec-file", default="", help="Optional local experiment YAML/JSON spec to embed verbatim into --packet for config diff")
     p_ins.add_argument("-v", "--verbose", action="store_true", help="Print full GPU/disk/sync/artifact telemetry even when healthy")
     p_ins.add_argument("--json", action="store_true", help="Emit structured JSON report + evaluation")
     p_ins.set_defaults(func=cmd_inspect)
@@ -4880,6 +5502,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_aud.add_argument("--prompt-field", default="", help="Explicit prompt/input column name (auto-detected if omitted)")
     p_aud.add_argument("--target-field", default="", help="Explicit target/completion column name (auto-detected if omitted)")
     p_aud.add_argument("--label-field", default="", help="Explicit label/gold column name for class distribution & collapse check")
+    p_aud.add_argument("--group-by", default="auto", help="Stratify length check by subset/dataset column (default: auto; pass 'none' to disable)")
     p_aud.add_argument("--tokenizer", default="", help="Optional HF tokenizer name/path to verify chat_template, pad==eos, truncation & decoded samples")
     p_aud.add_argument("--max-seq-len", type=int, default=0, help="Max sequence length for truncation & zero-supervision starvation checks (requires --tokenizer)")
     p_aud.add_argument("--max-rows", type=int, default=5000, help="Max rows to scan per split (default: 5000, 0=all)")

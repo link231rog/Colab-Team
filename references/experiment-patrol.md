@@ -8,9 +8,9 @@ Patrols exist to **diagnose bottlenecks, catch silent data/output corruption, ev
 
 1. **Stage 0 — 0-GPU Dataset & Model-Contract Gate (`colab-sync audit-data`)**: Before launching any full-scale job, reconcile **base model/tokenizer expectations ↔ training config ↔ actual dataset values** (never trust declared metadata alone):
    ```bash
-   # Local 0-CU check (writes data_audit.json; rc=2 on hard FAIL)
+   # Local 0-CU check (auto-stratifies length by dataset/subset column; rc=2 on hard FAIL)
    colab-sync audit-data ./data/train.jsonl \
-     --eval-dataset ./data/eval.jsonl \
+     --eval-dataset ./data/eval.jsonl --group-by auto \
      --tokenizer Qwen/Qwen2.5-7B-Instruct --max-seq-len 2048 \
      --out ./data_audit.json
 
@@ -21,12 +21,15 @@ Patrols exist to **diagnose bottlenecks, catch silent data/output corruption, ev
      --tokenizer Qwen/Qwen2.5-7B-Instruct --max-seq-len 2048 \
      --out ./data_audit.json --remote-out /content/<owner>-<task>/data_audit.json
    ```
-   - Deterministically flags: parse errors, missing required columns, empty prompts/targets, `prompt == target`, degenerate loops, `NaN`/`Inf`, exact duplicates, **same prompt with conflicting labels/answers**, single-class label collapse, **train↔eval exact overlap/leakage**, missing `chat_template`, `pad_token_id == eos_token_id`, **truncation starvation (`no_supervised_tokens`)**, and `completion_truncated`.
+   - Deterministically flags: parse errors, missing required columns, empty prompts/targets, `prompt == target`, degenerate loops, `NaN`/`Inf`, exact duplicates, **same prompt with conflicting labels/answers**, single-class label collapse, **subset length cliffs (`>=3x` mean ratio across `--group-by` subsets so short subsets never mask long-subset ETA!)**, **train↔eval exact overlap/leakage**, missing `chat_template`, `pad_token_id == eos_token_id`, **truncation starvation (`no_supervised_tokens`)**, and `completion_truncated`.
    - **Mandatory manual read**: read the 3 printed real/decoded sample records (including BOS/EOS/role markers) and confirm the exact text entering the model matches your task. Any `FAIL` blocks launch (`colab-sync launch --audit-file ./data_audit.json` enforces this automatically).
-2. **Map pipeline stages, inline canary eval & `patrol_spec.json` early-stop contract**: Identify all stages (`prep -> train -> eval -> infer -> sync`), expected outputs per stage, and resume flags. Wire a **lightweight periodic canary eval** (e.g. 50–100 held-out examples every N steps) alongside training logs so eval scores appear early instead of only at run end. Set `PYTHONUNBUFFERED=1` (guard `sys.stdout.reconfigure()` with `hasattr` under `ipykernel`) and log timestamped steps, `dt/step`, `loss`, `grad_norm`, RL stats (`reward_mean`, `reward_std`, `frac_reward_zero_std`, `clipped_ratio`, `entropy`, `kl`, `resp_len`), and `eval_*` scores to `/content/<owner>-<task>/run.log`. Create `patrol_spec.json` (locally or in `/content/<owner>-<task>/patrol_spec.json`) defining artifact globs, baseline, warmup `min_step`/`min_rows`, `require_eval_by_step`, and early-stop gates so every patrol has objective red/yellow lines:
+2. **Map pipeline stages, inline canary eval & `patrol_spec.json` contract**: Identify all stages (`prep -> train -> eval -> infer -> sync`), expected outputs per stage, and resume flags. Wire a **lightweight periodic canary eval** (e.g. 50–100 held-out examples every N steps) alongside training logs so eval scores appear early instead of only at run end. Set `PYTHONUNBUFFERED=1` (guard `sys.stdout.reconfigure()` with `hasattr` under `ipykernel`), optionally print one `RESOLVED_CONFIG: {...}` JSON line at startup, and log timestamped progress (`Chunk 1/15 ... took 12m, 32 items, 1500 queries`), `dt/step`, `loss`, `grad_norm`, RL stats (`reward_mean`, `reward_std`, `frac_reward_zero_std`, `clipped_ratio`, `entropy`, `kl`, `resp_len`), and `eval_*` scores to `/content/<owner>-<task>/run.log`. Create `patrol_spec.json` (locally or in `/content/<owner>-<task>/patrol_spec.json`) defining `expected_config` (reconciled against actual CLI/resolved config), `expected_stage_eta_h` / `max_work_per_item`, artifact globs, baseline, warmup `min_step`/`min_rows`, `require_eval_by_step`, and early-stop gates:
    ```json
    {
      "task_type": "rl",
+     "expected_config": { "b": 3, "s": 16, "sequential_update": false },
+     "expected_stage_eta_h": 3.0,
+     "max_work_per_item": 200,
      "require_eval_by_step": 50,
      "artifact_globs": ["outputs/*.jsonl", "runs/*/eval_results.json"],
      "min_rows": 20,
@@ -63,13 +66,21 @@ colab-sync watch-sync -s <owner>-<task> \
   --src /content/<owner>-<task>/outputs --dst hf://buckets/<org>/<bucket>/<owner>/<task>/outputs --once
 ```
 
-### Cadence 1 — `T+5m` Hardware Squeeze & First-10-Step Sanity Gate (Mandatory First Check)
-5 minutes after full-scale launch (or once steps 5–10 + first canary eval appear), inspect telemetry + logs + paired samples + training/serving code:
-- **First-10-step sanity gate**: Verify resolved config (model, renderer, lr, effective batch, dataset path), confirm loss/rewards are moving and finite (never all-zero reward or `frac_reward_zero_std == 1.0`), and read the first real paired `prompt -> output` samples before letting the run burn hours.
-- **Squeeze unused VRAM & compute (iso-semantics)**:
+### Cadence 1 — Boundary First-Unit Red-Team Audit (`--packet`) & `T+5m` Hardware Squeeze
+> **Anti-whack-a-mole rule (catching UNKNOWN future bugs)**: Static checklists only catch yesterday's bugs. Any unknown silent bug (CLI default overriding YAML, 10x extra queries/item, stale cache hitting wrong prompt, wrong ckpt loaded, eval parser bug, or 6x subset length cliff) exposes itself on **Unit #1 of each boundary**.
+
+Trigger a **Boundary First-Unit Red-Team Audit** at **3 mandatory checkpoints** (NOT every 10m): **(1) Launch Unit #1** (T+5m / steps 5–10 / Chunk 1), **(2) Every Stage or Subset Switch Unit #1** (e.g. switching from short split `KK` to long split `MASBench` — never inherit prior subset ETA!), and **(3) First Mid-Run Eval**:
+```bash
+# Single-SSH raw 5-part Evidence Packet (actual cmdline + resolved config + YAML spec + unit pace math + raw samples)
+colab-sync inspect -s <owner>-<task> --packet \
+  --spec-file ./configs/experiment.yaml --local-spec ./patrol_spec.json \
+  --packet-out ./logs/first_unit_packet.md
+```
+- **Independent Red-Team Review (zero confirmation bias)**: Hand ONLY the raw `--packet` output to a **fresh read-only subagent** (never pass a summarized "looks fine" note) with its embedded adversarial prompt: *"Assume this run has a silent bug that will invalidate the paper or burn 50+ CU. Diff actual cmdline/resolved config vs spec, back-calculate work/item x remaining units vs 12h VM budget, and inspect raw paired samples — return `PASS` (prove why) or `STOP: <exact bug + evidence>`."*
+- **Squeeze unused VRAM & compute (iso-semantics)** at T+5m:
   - **Training**: If VRAM free `>35%` (e.g. `<60 GiB` on 96 GB `G4`) or GPU util/power sags, raise `micro_batch` and lower `grad_accum` by the **same factor** (keeping global effective batch & optimization dynamics identical), increase eval batch size, tune `num_workers`/`pin_memory`/`prefetch_factor`, stage `.parquet` to `/content` SSD, and cap eval/save wall-time share to `<15%`.
   - **Pure-inference / precompute stages**: Do not reserve 40%+ empty VRAM for a training model that has not loaded yet — raise static serving VRAM to `0.85-0.90` (and raise hybrid SSM/Mamba state ratios if `#running-req` is capped while `#queue-req > 0`). Check serving logs for `#cached-token: 0` and sort/group requests by shared prompt prefix to unlock Radix/KV prefix caching; trim CUDA graph capture bounds to actual concurrency (`bs` / prompt len) instead of capturing unused shapes. Save/restart immediately while sunk cost is `<5m`.
-- **Record self-calibrated baseline**: Measure steady `step/s` (or `tok/s`), VRAM/power, and remaining steps/items per stage; compute real task `ETA`, then update `colab-board progress`.
+- **Record self-calibrated baseline**: Measure steady `step/s` (or `sec/chunk` per subset), VRAM/power, and remaining units per stage; compute real task `ETA`, then update `colab-board progress`.
 
 ### Cadence 2 — Every `~10m` 6-Axis Diagnosis, Data Sanity & Early-Stop Patrol
 Run the single-SSH unified probe **`colab-sync inspect`** first (auto-retries SSH `429`, extracts GPU/disk/RPO, parsed training/RL/eval metric series, artifact parse/empty/duplicate/loop rates, latest 3 real output samples, and evaluates `patrol_spec.json` gates into `OK | WARN | ABORT`, optionally writing health status directly onto the dashboard):
@@ -90,10 +101,10 @@ colab usage
 
 Inspect the `colab-sync inspect` output, live sample previews, and current stage source code across **6 axes** (cap max patrol gap `<=30m` on long runs):
 
-1. **Throughput vs 5m Baseline**: Did `step/s` drop `>20%`, is GPU util/power oscillating, or is `>35%` VRAM idle with `>20m` remaining?
-2. **Stage & Pipeline Flow**: Which stage is active? Did prior stage outputs validate (file count, schema, non-empty)? Is eval, metric computation, checkpointing, or synchronous upload taking `>15%` of wall time or blocking GPU compute?
-3. **Experiment Setup, Artifact & Data Quality (Silent Bug Gate)**: Never trust a traceback-free log alone. Inspect `colab-sync inspect`'s `setup` config checks, `data_audit.json` status, artifact stats, and **paired `prompt -> output | gold/score` sample previews**:
-   - **Experiment Setup / Config Flaws**: `fp16=True` instead of `bf16=True` on Ampere/Blackwell GPUs, `packing=True` combined with `completion_only_loss`/`assistant_only_loss` (corrupts loss masking), `eval_strategy=no` / `do_eval=False` (no mid-run validation), extreme `lr` (`>5e-3` or `<1e-7`), `max_grad_norm <= 0`, `num_train_epochs > 12`, tiny effective batch with high LR, or `max_seq_length` shorter than dataset p95 token length.
+1. **Throughput Cliff & Stage-ETA Physics (Never trust `GPU 100%` alone)**: Did `rate_drop_ratio >= 3x` (`throughput_cliff`), `projected_stage_eta_h > 12h` (`stage_eta_high` warn) / `> 24h` (`stage_eta_exceeded` abort), `work_per_item` exceed `patrol_spec.json`, or `step/s` drop `>20%` vs baseline? Any `>=3x` slowdown or `>12h` projection immediately triggers a `--packet` Red-Team Audit before burning more CU.
+2. **Stage/Subset Boundaries & Flow**: Did `pace.boundaries` switch to a new stage or dataset subset? Treat Unit #1 of every new stage/subset as a fresh `--packet` Red-Team Audit boundary. Did prior stage outputs validate (file count, schema, non-empty)? Is eval, checkpointing, or sync taking `>15%` of wall time?
+3. **Config Reconciliation, Experiment Setup & Data Quality (Silent Bug Gate)**: Never trust a traceback-free log alone. Inspect `config_spec_mismatch` (`expected_config` vs actual CLI/resolved config), `setup` config checks, `data_audit.json` status, artifact stats, and **paired `prompt -> output | gold/score` sample previews**:
+   - **Config Drift & Setup Flaws**: Any `expected_config` mismatch against actual `/proc/<pid>/cmdline` or resolved config (`ABORT`), `fp16=True` instead of `bf16=True` on Ampere/Blackwell GPUs, `packing=True` combined with `completion_only_loss`/`assistant_only_loss` (corrupts loss masking), `eval_strategy=no` / `do_eval=False` (no mid-run validation), extreme `lr` (`>5e-3` or `<1e-7`), `max_grad_norm <= 0`, `num_train_epochs > 12`, tiny effective batch with high LR, or `max_seq_length` shorter than dataset p95 token length.
    - **Inference / Eval / Data-Gen**: parse-error rate, empty/null answers, truncated completions, collapsed duplicate outputs (same boilerplate repeated across distinct prompts), degenerate repetition loops, all-zero eval metrics, prompt↔output misalignment, or `NaN`/`Inf` scores.
    - **Training / SFT / Pretrain**: bad label masking (all `-100` or unmasked prompt tokens), wrong chat template / EOS token, corrupted shard / wrong dtype (`fp16` overflow instead of `bf16`).
 4. **Metric Trajectory, Mid-Run Eval & Early-Stop Gate**: Evaluate trend + variance + eval curve + baseline gap by task family (treat missing mid-run eval as `pending`/warning via `require_eval_by_step`, never as healthy):
@@ -128,7 +139,7 @@ Inspect the `colab-sync inspect` output, live sample previews, and current stage
 | :--- | :--- | :--- | :--- |
 | **Underutilized 80G+ GPU** (`VRAM <65%`, `#queue-req > 0` with capped concurrency, or `#cached-token: 0`) | `nvidia-smi`, `dt/step`, serving queue/prefix-cache & batch config | Training: save ckpt, scale `micro_batch`↑ + `grad_accum`↓ (same global batch), raise `num_workers`. Pure inference: raise static VRAM (`0.85-0.90`) + state-cache ratio, group requests by shared prefix, trim oversized CUDA graph bounds, resume | Only skip if `<15m` left (`saved < 3x restart`) |
 | **Eval / save / sync bottleneck (`>15%` wall time)** | Timestamps around eval/save/upload in `run.log` | Subsample/shard intermediate eval, raise eval batch, switch uploads to async background, resume | Keep full eval for final checkpoint |
-| **Throughput decay (`step/s` down `>20%`) or `GPU <30%`** | Growing step time, disk/FUSE I/O, host RAM swap | Check memory leaks/growing history lists, copy `.parquet` to `/content` SSD, fix bottleneck & resume | Inspect `dmesg`/CPU throttling |
+| **Throughput decay (`step/s` down `>20%`), `>=3x` subset cliff, or `>12h` projected stage ETA** | `colab-sync inspect` `pace` (`rate_drop_ratio`, `projected_stage_eta_h`, `work_per_item`), `dmesg`, disk I/O | Immediately pull `colab-sync inspect --packet --spec-file <yaml>` and run a fresh Red-Team Audit: verify CLI defaults vs YAML, work/item, and prefix-cache hit rate; if config/work bloated, stop inner PID & fix immediately instead of burning 50+ CU at `GPU 100%` | Never let `GPU 100% + errs=0` override a `>12h` single-stage ETA or `>=3x` cliff |
 | **Silent data / output corruption** (`parse_err >=25%`, `empty >=30%`, `dup >=60%`, repetition loops, all-zero eval, `NaN` fields) | `colab-sync inspect` artifact stats + live sample previews | **Stop inner PID immediately**, save failing sample evidence, audit prompt/template/parser/mask/eval code, fix in place and re-run sanity check before resuming | If fix requires `>10m` offline audit, flush evidence and run `colab-board yield` (never let GPU idle) |
 | **RL collapse (`reward_std == 0`, `frac_reward_zero_std >= 0.98`, `reward_mean == 0` 15+ steps, `clipped_ratio >= 0.85`, `KL > 5`, `entropy < 0.01`, reward hacking)** | `colab-sync inspect` RL metric series + paired `prompt -> output` sample previews | **Stop inner PID immediately** on sustained collapse (`HEALTH: ABORT`), save `--save-report` + ckpt + rollout samples, inspect reward verifier / dropped dataset columns / `max_completion_length` / KL coef / lr | Fix verifier/column bug autonomously (never blindly restart); escalate before changing core RL objective on a fixed benchmark |
 | **Stage handoff bug / bad output / `Killed` / OOM** | Stage output files, traceback, `dmesg` | Push intact ckpt, fix stage script / lower `micro_batch` + raise `grad_accum` / enable grad ckpt, resume | Never `colab stop` on code/OOM faults |

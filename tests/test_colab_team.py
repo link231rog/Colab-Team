@@ -5207,6 +5207,100 @@ def test_colab_sync_inspect_terse_ok_and_experiment_setup_audit(tmp_path):
     assert "Setup:" in fmt_bad and "Board update:" not in fmt_bad
 
 
+def test_colab_sync_config_diff_pace_cliff_packet_and_stratified_audit(tmp_path, capsys):
+    """Verify expected_config drift, >=3x throughput cliff, >12h/>24h stage ETA, --packet, and --group-by audit."""
+    import colab_sync as cs
+
+    # 1. Replay B8 silent config override + KK->MASBench 14x chunk cliff + 39.2h projected ETA
+    rdir = tmp_path / "b8_incident"
+    (rdir / "outputs").mkdir(parents=True)
+    (rdir / "patrol_spec.json").write_text(
+        json.dumps({
+            "expected_config": {"b": 3, "s": 16, "sequential_update": False},
+            "max_work_per_item": 200,
+        }),
+        encoding="utf-8",
+    )
+    (rdir / "run.log").write_text(
+        "\n".join([
+            'RESOLVED_CONFIG: {"B": 4, "S": 32, "sequential_update": true, "max_greedy_steps": 3}',
+            "subset=KK",
+            "Chunk 1/5 took 12m, 32 items, 1400 queries",
+            "Chunk 2/5 took 11m, 32 items, 1380 queries",
+            "subset=MASBench",
+            "Chunk 1/15 took 168m, 32 items, 38266 queries",
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    (rdir / "outputs" / "stage0_preview.jsonl").write_text(
+        json.dumps({"prompt": "Solve multi-agent trace", "response": "step_k=3 subset_eval", "score": 0.0}) + "\n",
+        encoding="utf-8",
+    )
+
+    probe_script = cs._build_inspect_probe_script(remote_dir=str(rdir), samples=2)
+    r = subprocess.run([sys.executable, "-"], input=probe_script, capture_output=True, text=True, timeout=20)
+    assert r.returncode == 0, r.stderr
+    raw_line = next(ln for ln in reversed(r.stdout.splitlines()) if cs.INSPECT_JSON_MARKER in ln)
+    rep = json.loads(raw_line.split(cs.INSPECT_JSON_MARKER, 1)[1])
+    # Simulate GPU 100% healthy telemetry — physics & config gates must STILL catch the bug
+    rep["gpus"] = [{"name": "NVIDIA RTX PRO 6000", "util_pct": 100.0, "vram_used_mib": 78000.0, "vram_total_mib": 97000.0}]
+
+    pace = rep["pace"]
+    assert pace["boundaries"] == ["subset=KK", "subset=MASBench"]
+    assert pace["progress"]["unit"] == "chunk" and pace["progress"]["done"] == 1 and pace["progress"]["total"] == 15
+    assert pace["rate_drop_ratio"] >= 10.0
+    assert pace["projected_stage_eta_h"] > 35.0
+    assert pace["work_per_item"] > 1000.0
+
+    ev = cs.evaluate_inspect_report(rep)
+    codes = {f["code"] for f in ev["findings"]}
+    assert ev["health"] == "abort"
+    assert ev["recommended_decision"] == "FIX_DATA_OR_CODE"
+    assert "config_spec_mismatch" in codes
+    assert "stage_eta_exceeded" in codes
+    assert "throughput_cliff" in codes
+    assert "work_per_item_exceeded" in codes
+
+    # Verify First-Unit Adversarial Audit Evidence Packet (--packet + --spec-file)
+    spec_yaml = tmp_path / "exp.yaml"
+    spec_yaml.write_text("base_8_static:\n  B: 3\n  S: 16\n  sequential_update: false\n", encoding="utf-8")
+    pkt = cs.format_inspect_packet(
+        rep,
+        ev,
+        session="alice-b8-g4",
+        task_id="alice-b8",
+        spec_file_path=str(spec_yaml),
+        spec_file_excerpt=spec_yaml.read_text(encoding="utf-8"),
+    )
+    assert "# FIRST-UNIT AUDIT PACKET [alice-b8-g4]" in pkt
+    assert "## 1. Execution Provenance" in pkt
+    assert "## 2. Work-Unit, Stage Boundaries & Projected Stage ETA" in pkt
+    assert "subset=KK -> subset=MASBench" in pkt
+    assert "sequential_update: false" in pkt
+    assert "## 5. Raw Input -> Output Samples" in pkt
+    assert "## Adversarial Red-Team Audit Prompt" in pkt
+
+    # 2. Stratified `colab-sync audit-data --group-by auto` catches 7x subset length cliff
+    ds_file = tmp_path / "mixed_subsets.jsonl"
+    rows = []
+    for i in range(10):
+        rows.append({"dataset": "kk", "prompt": "short logic " + ("x" * 80) + str(i), "completion": "ans " + str(i)})
+    for i in range(10):
+        rows.append({"dataset": "masbench", "prompt": "long trace " + ("y" * 700) + str(i), "completion": "ans " + str(i)})
+    ds_file.write_text("\n".join(json.dumps(x) for x in rows) + "\n", encoding="utf-8")
+
+    out_audit = tmp_path / "mixed_audit.json"
+    rc = cs.main(["audit-data", str(ds_file), "--out", str(out_audit)])
+    assert rc == 0  # warn does not block unless --fail-on-warn
+    audit_out = capsys.readouterr().out
+    assert "GroupLen (dataset):" in audit_out
+    saved = json.loads(out_audit.read_text(encoding="utf-8"))
+    assert saved["report"]["group_len"]["field"] == "dataset"
+    assert saved["report"]["group_len"]["max_mean_ratio"] >= 6.0
+    assert any(f["code"] == "data.group_length_cliff" for f in saved["evaluation"]["findings"])
+
+
+
 
 
 

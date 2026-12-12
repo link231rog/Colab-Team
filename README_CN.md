@@ -34,8 +34,8 @@ flowchart LR
 - **`colab-team-dashboard`（别名 `colab-top`）**：Textual 只读终端看板（不执行开卡/停卡，不 SSH 探测队友机器）。支持多账号聚合余额、烧币速率、续航、分账号槽位与 412 状态、识别 `[?]` 归属、任务进度、排队名单及本人会话 `nvidia-smi` 指标与日志尾部。
 - **`colab-grab`**：零依赖后台抢卡器。启动过滤 `eligibleGpus`，默认并发蹲守 **80G+ 池**（`G4` + `A100 --high-mem`），多账号场景下默认并发齐抢（`--account-policy parallel|balanced|order`，多账号同时中卡自动把多余热卡转交排队者或立即停卡，遇 `412` 独立冷却不阻塞另一健康账号），支持伴生 `--dev-l4` 调试卡、`--wake-agent codex|codex-queue|claude`、飞书/钉钉/Slack Webhook（日志脱敏路径令牌）及 `--wake-cmd`。
 - **`colab-board`**：零依赖共享看板与热卡交接 CLI（`flock` 锁保护）。管理排队（`wait`）、认领（`claim`）、进度（`progress`）、中途让卡（`yield`）、交接/留卡（`finish`/`reap`）、同步清理（`sync`），并提供免 `gcloud` 多账号注册（`account add/list/set/test/remove/install-shim`）与透明 `colab` 路由垫片（`colab_shim.py`）。
-- **`colab-sync`**：零依赖安全传码、0-GPU 发车前数据体检、两步启动、离机增量同步、单次 SSH 巡检诊断、超时兜底、跨卡直传与 JIT 缓存 CLI，支持按会话自动路由所属账号（含跨账号 `sync-vm`）。`audit-data` 0-GPU 秒查数据集与模型契约（解析错误、缺列、空值/重复/同题冲突标注、单类坍塌、train↔eval 泄露、可选 tokenizer 模板/截断饿死/EOS 检查 + 3 条真实解码样本）并落盘 `data_audit.json`（可配合 `launch --audit-file` 做发车硬门禁）；`push` 剔除 macOS xattr 告警并硬拦 `>20 MiB` 大数据；`launch` 核验脚本字节数后 `setsid` 验活，通过 `stdin` 自动注入本机 HF Token（`0600`）并固定 `HF_TOKEN_PATH`，可选挂接 `watch-sync`（`<=15m` RPO 同步至 HF Buckets/Datasets/Models、GCS、S3）；`inspect` 单次 SSH 同时巡检 GPU/磁盘/RPO、SFT/RL/Eval 指标曲线、输入→输出配对样本与 `patrol_spec.json` 早停门禁；`exec` 套进程组硬超时；`jit-key`/`jit-save`/`jit-load` 存取同架构编核缓存。
-- **Agent Skill（`SKILL.md` + `references/`）**：规范总成本选卡、**0-GPU `audit-data` 数据体检门禁 + 并行 10 分钟 `L4` 全链路探路**、保活预装 `torch`/CUDA、`colab-sync` 后台运行与 `<=15m` 离机回传、**T+5m 压榨 + 前 10 步/首轮 Eval 校验 + 10 分钟六维质量巡检与早停止损**（数据/坍塌等机械故障自动止损，基线落后等科学决策分级上报），以及短子代理巡检隔离与干净命令规范。
+- **`colab-sync`**：零依赖安全传码、0-GPU 发车前数据体检、两步启动、离机增量同步、单次 SSH 巡检诊断、超时兜底、跨卡直传与 JIT 缓存 CLI，支持按会话自动路由所属账号（含跨账号 `sync-vm`）。`audit-data` 0-GPU 秒查数据集与模型契约（解析错误、缺列、空值/重复/同题冲突标注、单类坍塌、`--group-by` 分层子集长度断崖预警、train↔eval 泄露、可选 tokenizer 模板/截断饿死/EOS 检查 + 3 条真实解码样本）并落盘 `data_audit.json`（可配合 `launch --audit-file` 做发车硬门禁）；`push` 剔除 macOS xattr 告警并硬拦 `>20 MiB` 大数据；`launch` 核验脚本字节数后 `setsid` 验活，通过 `stdin` 自动注入本机 HF Token（`0600`）并固定 `HF_TOKEN_PATH`，可选挂接 `watch-sync`（`<=15m` RPO 同步至 HF Buckets/Datasets/Models、GCS、S3）；`inspect` 支持双层监控——日常 10m 静默巡检（`expected_config` 配置对账、`>=3x` 吞吐断崖与 `>12h` 单段外推 ETA 物理报警、实验设置/SFT/RL/Eval/产物检查，正常仅输出 1 行）与 `--packet --spec-file <yaml>` 边界首件 5 项原始证据包（供独立只读红队在开跑/切阶段/切子集/首轮 Eval 做有罪推定验货）；`exec` 套进程组硬超时；`jit-key`/`jit-save`/`jit-load` 存取同架构编核缓存。
+- **Agent Skill（`SKILL.md` + `references/`）**：规范总成本选卡、**0-GPU `audit-data` 分层数据体检门禁 + 并行 10 分钟 `L4` 全链路探路**、保活预装 `torch`/CUDA、`colab-sync` 后台运行与 `<=15m` 离机回传、**双层监控（日常 10m 静默物理底座 + 边界首件 `--packet` 独立红队审计）**、10h 提醒 / 11h 按 ETA 预算决定换卡或原卡跑完，以及短子代理巡检隔离与干净命令规范。
 
 ## 安装（个人单机）
 
@@ -78,6 +78,7 @@ colab-sync push -s alice-sft-g4 .                          # 零 xattr、默认�
 colab-sync launch -s alice-sft-g4 ./scripts/setup_run.sh --audit-file ./data_audit.json \
   --sync-every 15 --sync-src /content/alice-sft/runs --sync-dst hf://buckets/org/bucket/alice-sft/runs
 colab-sync inspect -s alice-sft-g4 --local-spec ./patrol_spec.json --update-board --save-report ./patrol.json
+colab-sync inspect -s alice-sft-g4 --packet --spec-file ./configs/exp.yaml   # 边界首件红队审计 5 项原始证据包
 colab-sync exec -s alice-sft-g4 --timeout 45 -f probe.py   # SSH 429 时带进程组硬超时兜底
 colab-sync jit-load -s alice-sft-g4 --remote hf://buckets/org/cache/jit --pkg sglang  # 恢复同架构 JIT 缓存
 colab-board progress alice-sft --pct 65 --eta-min 25 --stage "step 325/500"
