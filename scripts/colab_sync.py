@@ -2434,6 +2434,7 @@ def _build_inspect_probe_script(
     samples: int = 3,
     tail_lines: int = 30,
     extra_metric_keys: list[str] | None = None,
+    gpu_samples: int = 5,
 ) -> str:
     """Build a self-contained stdlib-only remote Python probe for `colab-sync inspect`."""
     cfg = {
@@ -2444,6 +2445,7 @@ def _build_inspect_probe_script(
         "samples": max(0, min(10, int(samples))),
         "tail_lines": max(5, min(200, int(tail_lines))),
         "extra_metric_keys": list(extra_metric_keys or []),
+        "gpu_samples": max(1, min(10, int(gpu_samples))),
         "marker": INSPECT_JSON_MARKER,
     }
     cfg_json = json.dumps(cfg, ensure_ascii=False)
@@ -2477,26 +2479,72 @@ def _trunc(s, n=160):
     s = re.sub(r"\\s+", " ", str(s or "")).strip()
     return s if len(s) <= n else (s[: n - 1] + "…")
 
-# 1. GPU telemetry
-gpus = []
-rc, out, _ = _run([
-    "nvidia-smi",
-    "--query-gpu=name,utilization.gpu,utilization.memory,memory.used,memory.total,power.draw,temperature.gpu",
-    "--format=csv,noheader,nounits",
-])
-if rc == 0:
+# 1. On-machine multi-second GPU telemetry (5x1s median; never fooled by 1s spike or panel cache)
+def _med_num(xs):
+    vals = [x for x in xs if x is not None]
+    if not vals:
+        return None
+    vals.sort()
+    return vals[len(vals) // 2]
+
+gpu_sample_target = max(1, int(CFG.get("gpu_samples", 5)))
+gpu_frames = []
+for si in range(gpu_sample_target):
+    rc, out, _ = _run([
+        "nvidia-smi",
+        "--query-gpu=name,utilization.gpu,utilization.memory,memory.used,memory.total,power.draw,power.limit,temperature.gpu",
+        "--format=csv,noheader,nounits",
+    ])
+    if rc != 0:
+        break
+    frame = []
     for ln in out.splitlines():
         parts = [p.strip() for p in ln.split(",")]
-        if len(parts) >= 7:
-            gpus.append({{
+        if len(parts) >= 8:
+            frame.append({{
                 "name": parts[0],
                 "util_pct": _safe_float(parts[1]),
                 "mem_util_pct": _safe_float(parts[2]),
                 "vram_used_mib": _safe_float(parts[3]),
                 "vram_total_mib": _safe_float(parts[4]),
                 "power_w": _safe_float(parts[5]),
-                "temp_c": _safe_float(parts[6]),
+                "power_limit_w": _safe_float(parts[6]),
+                "temp_c": _safe_float(parts[7]),
             }})
+    if not frame:
+        break
+    gpu_frames.append(frame)
+    if si + 1 < gpu_sample_target:
+        time.sleep(1.0)
+
+gpus = []
+if gpu_frames:
+    n_gpus = len(gpu_frames[0])
+    n_samp = len(gpu_frames)
+    for gi in range(n_gpus):
+        g_hist = [fr[gi] for fr in gpu_frames if gi < len(fr)]
+        utils = [x["util_pct"] for x in g_hist if x["util_pct"] is not None]
+        mutils = [x["mem_util_pct"] for x in g_hist if x["mem_util_pct"] is not None]
+        pws = [x["power_w"] for x in g_hist if x["power_w"] is not None]
+        plim = _med_num([x["power_limit_w"] for x in g_hist])
+        pw_med = _med_num(pws)
+        pw_pct = round(pw_med / plim * 100.0, 1) if (pw_med is not None and plim and plim > 0) else None
+        gpus.append({{
+            "name": g_hist[0]["name"],
+            "samples_n": n_samp,
+            "util_pct": _med_num(utils),
+            "util_min": min(utils) if utils else None,
+            "util_max": max(utils) if utils else None,
+            "mem_util_pct": _med_num(mutils),
+            "vram_used_mib": _med_num([x["vram_used_mib"] for x in g_hist]),
+            "vram_total_mib": _med_num([x["vram_total_mib"] for x in g_hist]),
+            "power_w": pw_med,
+            "power_limit_w": plim,
+            "power_pct": pw_pct,
+            "power_min": min(pws) if pws else None,
+            "power_max": max(pws) if pws else None,
+            "temp_c": _med_num([x["temp_c"] for x in g_hist]),
+        }})
 
 # 2. Top processes & execution provenance (full cmdlines + CLI flags + git SHA)
 procs = []
@@ -2567,7 +2615,7 @@ if rc == 0:
             cmd_full = parts[4].strip()
             if any(tok in cmd_full.lower() for tok in ("python", "bash", "sh ", "torchrun", "accelerate", "vllm", "sglang", "uv ")):
                 if len(job_cmdlines) < 4:
-                    job_cmdlines.append({{"pid": parts[0], "etime": parts[3], "cmd": _trunc(cmd_full, 500)}})
+                    job_cmdlines.append({{"pid": parts[0], "pcpu": _safe_float(parts[1]), "etime": parts[3], "cmd": _trunc(cmd_full, 500)}})
                     for ck, cv in _extract_cli_args(cmd_full).items():
                         cli_args.setdefault(ck, cv)
 
@@ -2579,10 +2627,77 @@ if rc_g == 0 and out_g.strip():
     if rc_s == 0:
         git_info["dirty_files"] = len([x for x in out_s.splitlines() if x.strip()])
 
+# 2b. Active-process on-machine environment & fast-kernel probe (/proc/<pid>/exe & non-secret tuning env)
+SECRET_ENV_SUBS = ("TOKEN", "KEY", "SECRET", "PASS", "AUTH", "COOKIE", "CRED", "PRIVATE", "WEBHOOK", "URL")
+TUNING_ENV_SUBS = (
+    "CUDA", "TORCH", "TRITON", "SGLANG", "VLLM", "NCCL", "OMP_", "HF_HOME",
+    "HWC_", "MAX_TOKENS", "BATCH", "CONCURRENCY", "WORKERS", "ATTN", "FLASH",
+    "COMPILE", "MEM", "DTYPE", "PRECISION", "PYTORCH", "TOKENIZERS", "FLAGS",
+)
+KERNEL_PKGS = ("torch", "triton", "flash_attn", "causal_conv1d", "fla", "xformers", "bitsandbytes", "sglang", "vllm")
+runtime_env = {{"python": "", "installed_kernels": [], "missing_kernels": [], "tuning_env": {{}}, "job_pcpu": None}}
+target_job = None
+for jc in job_cmdlines:
+    if "python" in str(jc.get("cmd") or "").lower():
+        target_job = jc
+        break
+if target_job is None and job_cmdlines:
+    target_job = job_cmdlines[0]
+if target_job:
+    runtime_env["job_pcpu"] = target_job.get("pcpu")
+    tpid = str(target_job.get("pid") or "").strip()
+    py_exe = ""
+    if tpid.isdigit():
+        proc_exe = Path(f"/proc/{{tpid}}/exe")
+        try:
+            if proc_exe.exists():
+                py_exe = os.path.realpath(str(proc_exe))
+        except Exception:
+            pass
+        proc_env = Path(f"/proc/{{tpid}}/environ")
+        try:
+            if proc_env.is_file():
+                raw_env = proc_env.read_bytes().split(b"\\x00")
+                for item in raw_env:
+                    if b"=" not in item:
+                        continue
+                    ek_b, ev_b = item.split(b"=", 1)
+                    ek = ek_b.decode("utf-8", errors="ignore").strip()
+                    ev = ev_b.decode("utf-8", errors="ignore").strip()
+                    eku = ek.upper()
+                    if not ek or any(sec in eku for sec in SECRET_ENV_SUBS):
+                        continue
+                    if any(tk in eku for tk in TUNING_ENV_SUBS):
+                        if len(runtime_env["tuning_env"]) < 24:
+                            runtime_env["tuning_env"][ek] = _trunc(ev, 100)
+        except Exception:
+            pass
+    if not py_exe:
+        cmd0 = str(target_job.get("cmd") or "").split()
+        if cmd0 and "python" in os.path.basename(cmd0[0]).lower() and os.path.exists(cmd0[0]):
+            py_exe = cmd0[0]
+    if py_exe and "python" in os.path.basename(py_exe).lower():
+        runtime_env["python"] = py_exe
+        kcheck_code = (
+            "import importlib.util, json; "
+            f"pkgs={{list(KERNEL_PKGS)!r}}; "
+            "print(json.dumps([p for p in pkgs if importlib.util.find_spec(p) is not None]))"
+        )
+        rc_k, out_k, _ = _run([py_exe, "-c", kcheck_code], timeout=4)
+        if rc_k == 0 and out_k.strip():
+            try:
+                inst = json.loads(out_k.strip().splitlines()[-1])
+                if isinstance(inst, list):
+                    runtime_env["installed_kernels"] = inst
+                    runtime_env["missing_kernels"] = [p for p in KERNEL_PKGS if p not in inst]
+            except Exception:
+                pass
+
 provenance = {{
     "job_cmdlines": job_cmdlines,
     "cli_args": cli_args,
     "git": git_info,
+    "runtime_env": runtime_env,
 }}
 
 # 3. Disk usage
@@ -2892,10 +3007,21 @@ if log_file is not None:
             except Exception:
                 pass
 
-    err_counts = {{"oom": 0, "cuda_error": 0, "traceback": 0, "killed": 0, "nonfinite_lines": 0}}
+    err_counts = {{"oom": 0, "cuda_error": 0, "traceback": 0, "killed": 0, "nonfinite_lines": 0, "slow_fallbacks": 0}}
     err_samples = []
+    fallback_samples = []
     series = {{}}
     nonfinite_keys = set()
+    FALLBACK_RE = re.compile(
+        r"(?:fast path is not available|falling back to|fallback to|slow path|eager attention|pure python|torch\\.compile.*disabled|(?:causal_conv1d|flash[_-]attn|flash[_-]linear[_-]attention|\\bfla\\b).*(?:not installed|not available|unavailable|missing|fallback))",
+        re.IGNORECASE,
+    )
+    for fln in all_scan_lines:
+        if FALLBACK_RE.search(fln):
+            err_counts["slow_fallbacks"] += 1
+            tfln = _trunc(fln, 180)
+            if tfln not in fallback_samples and len(fallback_samples) < 5:
+                fallback_samples.append(tfln)
 
     # Universal pace, boundary transition, work-per-item & projected stage ETA parser
     BOUNDARY_KV_RE = re.compile(r"(?<![A-Za-z0-9_])(stage|subset|dataset|benchmark|split)\\s*[:=]\\s*([A-Za-z0-9_./-]{{2,40}})", re.IGNORECASE)
@@ -3148,6 +3274,7 @@ if log_file is not None:
         "tail": [_trunc(x, 200) for x in lines[-CFG["tail_lines"]:]],
         "errors": err_counts,
         "error_samples": err_samples,
+        "fallback_samples": fallback_samples,
         "metrics": metrics_summary,
     }}
 
@@ -3543,20 +3670,55 @@ def evaluate_inspect_report(
 
     gpus = report.get("gpus") or []
     gpu_util = 0.0
+    mem_util_pct = -1.0
+    power_w = 0.0
+    power_lim = 0.0
+    power_pct = -1.0
     vram_pct = 0.0
+    gpu_samples_n = 1
     if gpus and isinstance(gpus[0], dict):
         g0 = gpus[0]
         gpu_util = float(g0.get("util_pct") or 0.0)
+        if g0.get("mem_util_pct") is not None:
+            mem_util_pct = float(g0["mem_util_pct"])
+        if g0.get("power_w") is not None:
+            power_w = float(g0["power_w"])
+        if g0.get("power_limit_w") is not None:
+            power_lim = float(g0["power_limit_w"])
+        if g0.get("power_pct") is not None:
+            power_pct = float(g0["power_pct"])
+        elif power_w > 0 and power_lim > 0:
+            power_pct = power_w / power_lim * 100.0
+        gpu_samples_n = int(g0.get("samples_n") or 1)
         v_used = float(g0.get("vram_used_mib") or 0.0)
         v_tot = float(g0.get("vram_total_mib") or 0.0)
         if v_tot > 0:
             vram_pct = v_used / v_tot * 100.0
+
+    # On-machine sustained GPU starvation / CPU-dispatch bottleneck detection (power/TDP + mem_bw + util)
+    if gpus and 5.0 <= gpu_util <= 55.0:
+        low_power = power_pct > 0.0 and power_pct < 35.0
+        low_bw = 0.0 <= mem_util_pct < 15.0
+        if low_power or low_bw:
+            pw_s = f"{power_w:.0f}/{power_lim:.0f}W ({power_pct:.0f}% TDP)" if power_lim > 0 else f"{power_w:.0f}W"
+            bw_s = f"{mem_util_pct:.0f}%" if mem_util_pct >= 0 else "?"
+            add(
+                "warn",
+                "runtime",
+                "gpu_starved_cpu_bound",
+                f"GPU starved ({gpu_samples_n}s med): util={gpu_util:.0f}% mem_bw={bw_s} power={pw_s} — inspect CPU loop / missing CUDA kernels / batching",
+            )
 
     # 1. Log & training/RL metric anomalies
     log = report.get("log") if isinstance(report.get("log"), dict) else {}
     log_metrics = log.get("metrics") if isinstance(log.get("metrics"), dict) else {}
     errs = log.get("errors") if isinstance(log.get("errors"), dict) else {}
     log_age = float(log.get("age_min") or 0.0) if log.get("found") else 0.0
+
+    fb_samples = log.get("fallback_samples") or []
+    if fb_samples or int(errs.get("slow_fallbacks") or 0) > 0:
+        sample_msg = str(fb_samples[0])[:110] if fb_samples else f"{errs.get('slow_fallbacks')} fallback warning(s)"
+        add("warn", "runtime", "silent_slow_path_fallback", f"slow-path kernel fallback in log: {sample_msg}")
 
     nonfinite_keys = [k for k, info in log_metrics.items() if isinstance(info, dict) and info.get("has_nonfinite")]
     if nonfinite_keys or int(errs.get("nonfinite_lines") or 0) > 0:
@@ -3896,7 +4058,10 @@ def evaluate_inspect_report(
         cats = {f["category"] for f in warns}
         if "data" in cats or "metric" in cats or "setup" in cats or "pace" in cats:
             rec = "STOP_OR_ESCALATE"
-        elif "runtime" in cats and gpus and vram_pct < 65.0 and gpu_util > 5.0:
+        elif "runtime" in cats and (
+            any(f["code"] in ("gpu_starved_cpu_bound", "silent_slow_path_fallback") for f in warns)
+            or (gpus and vram_pct < 65.0 and gpu_util > 5.0)
+        ):
             rec = "HOT_TUNE_RESUME"
         else:
             rec = "KEEP"
@@ -3979,10 +4144,21 @@ def format_inspect_report(
             g0 = gpus[0]
             v_u = (g0.get("vram_used_mib") or 0) / 1024.0
             v_t = (g0.get("vram_total_mib") or 0) / 1024.0
+            pw_s = f"{g0.get('power_w', '?')}/{g0.get('power_limit_w')}W" if g0.get("power_limit_w") else f"{g0.get('power_w', '?')}W"
+            bw_s = f" mem_bw={g0.get('mem_util_pct')}%" if g0.get("mem_util_pct") is not None else ""
+            sn_s = f" ({g0.get('samples_n')}s med)" if int(g0.get("samples_n") or 1) > 1 else ""
             lines.append(
-                f"GPU: {g0.get('name', '?')} | util={g0.get('util_pct', '?')}% "
-                f"VRAM={v_u:.1f}/{v_t:.1f} GiB | P={g0.get('power_w', '?')}W T={g0.get('temp_c', '?')}C"
+                f"GPU{sn_s}: {g0.get('name', '?')} | util={g0.get('util_pct', '?')}%{bw_s} "
+                f"VRAM={v_u:.1f}/{v_t:.1f} GiB | P={pw_s} T={g0.get('temp_c', '?')}C"
             )
+        renv = (report.get("provenance") or {}).get("runtime_env") or {}
+        if renv.get("python") or renv.get("tuning_env"):
+            inst_k = ",".join(renv.get("installed_kernels") or []) or "none"
+            miss_k = ",".join(renv.get("missing_kernels") or []) or "none"
+            lines.append(f"Env ({renv.get('python') or '?'}, pcpu={renv.get('job_pcpu', '?')}%): installed=[{inst_k}] missing=[{miss_k}]")
+            if renv.get("tuning_env"):
+                ebits = [f"{k}={v}" for k, v in list(renv["tuning_env"].items())[:8]]
+                lines.append("TuningEnv: " + " | ".join(ebits))
         disk = report.get("disk") or {}
         sync_i = report.get("sync") or {}
         rpo_s = (
@@ -4121,9 +4297,26 @@ def format_inspect_packet(
     cmds = prov.get("job_cmdlines") or []
     if cmds:
         for c in cmds[:3]:
-            lines.append(f"- Active CMD [pid={c.get('pid')} etime={c.get('etime')}]: `{c.get('cmd')}`")
+            lines.append(f"- Active CMD [pid={c.get('pid')} pcpu={c.get('pcpu','?')}% etime={c.get('etime')}]: `{c.get('cmd')}`")
     else:
         lines.append("- Active CMD: (none detected)")
+    renv = prov.get("runtime_env") if isinstance(prov.get("runtime_env"), dict) else {}
+    if renv.get("python"):
+        lines.append(
+            f"- Active Python Env (`{renv['python']}`): installed={renv.get('installed_kernels') or []} "
+            f"| missing={renv.get('missing_kernels') or []}"
+        )
+    if renv.get("tuning_env"):
+        lines.append("- Active Tuning Env: " + ", ".join(f"{k}={v!r}" for k, v in list(renv["tuning_env"].items())[:12]))
+    gpus_p = report.get("gpus") or []
+    if gpus_p and isinstance(gpus_p[0], dict):
+        g0 = gpus_p[0]
+        lines.append(
+            f"- On-Machine GPU ({g0.get('samples_n', 1)}s med): {g0.get('name', '?')} | "
+            f"util={g0.get('util_pct')}% (range {g0.get('util_min')}..{g0.get('util_max')}%) | "
+            f"mem_bw={g0.get('mem_util_pct')}% | vram={g0.get('vram_used_mib')}/{g0.get('vram_total_mib')} MiB | "
+            f"power={g0.get('power_w')}/{g0.get('power_limit_w')}W ({g0.get('power_pct')}% TDP)"
+        )
 
     setup_obj = report.get("setup") if isinstance(report.get("setup"), dict) else {}
     all_sv = setup_obj.get("all_values") if isinstance(setup_obj.get("all_values"), dict) else {}
@@ -4313,6 +4506,7 @@ def cmd_inspect(args: argparse.Namespace) -> int:
         samples=args.samples,
         tail_lines=args.tail_lines,
         extra_metric_keys=extra_keys,
+        gpu_samples=getattr(args, "gpu_samples", 5),
     )
     r = _ssh_run_with_429_retry(
         sess,
@@ -4413,21 +4607,23 @@ def build_patrol_prompt(
     spec_file: str = "",
     remote_dir: str = "",
 ) -> str:
-    """Return a concise, high-pressure Owner Patrol Prompt (zero state machine; drives active discovery & execution)."""
+    """Return a zero-checklist, maximum-pressure, direct-on-machine Owner Patrol Prompt."""
     tid = task_id or session
     rdir = remote_dir or f"/content/{tid}"
     spec_flag = f" --spec-file {shlex.quote(spec_file)}" if spec_file else ""
     return (
-        f"你是 [{session}]（任务 `{tid}`，目录 `{rdir}`）的性能与结果 Owner，**不是看门狗**。"
-        "严禁把“GPU 100% / 零报错 / 进度在涨”当成正常！每次巡检默认假设当前实验存在**静默 bug 或 2–5x 提速空间**，按以下 4 步执行：\n"
-        f"1. **查现状**：执行 `colab-sync inspect -s {session} --remote-dir {rdir} --update-board`；"
-        f"若刚开跑、刚切阶段/新子集、刚出首次 Eval、或单段外推 ETA > 6h / 掉速，追加 `colab-sync inspect -s {session} --packet{spec_flag}` 核对生效配置、真实样本与耗时大头。\n"
-        "2. **找瓶颈（必须反算）**：拆解当前单步/单 chunk 的真实耗时去向（rollout/生成 vs 反向训练 vs 评测 vs serving/KV 占用 vs I/O）及硬件匹配度（如 FP8 是否落在了无原生 FP8 的 A100 而非 G4、显存是否空置 >35%、单条 `model.generate()` 是否未批量化），并核对真实输出与指标是否异常。\n"
-        "3. **直接动刀或立刻上报（禁止憋着等用户问）**：\n"
-        "   - 发现配置/数据/指标坍塌：立刻保存证据、停内部进程修复（保持 VM 热态；>10m 修复先 `colab-board yield`）。\n"
-        "   - 发现**同语义优化**且预计可提速 >=1.5x（或省 >=1h 且收益 >3x 重启成本，如批量化生成、调 KV/前缀缓存、升 batch/降 grad_accum、空槽并行 `colab-grab --pools g4 --roll-from` 升卡）：**不要等用户问，直接保存 ckpt、改码/调参并热重启，验证提速后用 2–3 行回报「瓶颈 → 已执行改动 → 实测提速」**。\n"
-        "   - 发现**涉实验语义优化**（如截断上下文、改采样数 S/B）或基线明显落后：**立刻推送具体 ROI 方案（当前耗时/CU → 改动后耗时/CU）请用户拍板**，严禁沉默数小时。\n"
-        "4. **静默过关红线**：只有当你真的试图挑刺并核实**零配置/数据/指标异常、且已无 >=1.5x 可执行提速空间**时，才允许只输出 1 行：`正常（step/chunk=...，关键指标=...）。` 禁止输出 GPU/磁盘/同步状态废话墙。"
+        f"你是 [{session}]（任务 `{tid}`，目录 `{rdir}`）的唯一责任人（Owner），**绝不是看门狗，绝不准只看 Colab/本地面板糊弄过关**。"
+        "你必须默认假设：此刻这台机器正在静默浪费算力、存在隐藏配置/环境/代码缺陷、或跑着严重次优的慢路径——**有罪推定，直到你在真机上拿出铁证推翻为止**。\n"
+        f"1. **直接上真机查底细**：先运行 `colab-sync inspect -s {session} --remote-dir {rdir} --update-board`（必要时直接运行 `--packet{spec_flag}` 或通过 SSH 直查机器上的进程、环境、日志与源码），严禁拿面板摘要或单秒截图当真相。\n"
+        "2. **从第一性原理往死里拷问 4 件事（不准照着固定清单走过场）**：\n"
+        "   - **真机硬件与进程**：连续多秒看真实 GPU 利用率、显存带宽、功耗、显存占用和 CPU 负载——硬件到底有没有真正打满？如果没打满或有明显空档，时间究竟卡死在哪个函数、哪个环节、哪段 I/O 或 CPU 调度上？\n"
+        "   - **真机环境与生效配置**：检查跑实验那个真实 Python 环境里依赖和底层加速内核是否齐全、日志里有没有静默降级、进程实际生效的参数和环境变量有没有与实验设计偏离或残留旧的临时限流？\n"
+        "   - **真实产出与指标质量**：直接打开最新结果文件和原始输入→输出样本，对照实验目标追问结果是不是真的有效、有没有静默损坏、分布异常或科学意义上的无效空转？\n"
+        "   - **硬件与算力性价比**：当前卡型和调度方式对这个负载是不是严重吃亏？有没有立刻能落地的更快跑法？\n"
+        "3. **查到问题立刻处置，严禁憋着等用户来问**：\n"
+        "   - 凡是**确定性故障、静默降级、环境/配置错误，或任何不改变实验科学口径的性能优化**：不要等用户问，立刻查清根因、保全 checkpoint 后直接动手修/改/提速并重启验证，然后用最简短的几句话交代「发现的真问题 → 根因证据 → 已执行动作与实测变化」。\n"
+        "   - 凡是**会改变实验语义的优化取舍**或**需要用户拍板的科学早停**：第一时间拿出量化对比和明确建议推送给用户，绝不拖延。\n"
+        "4. **静默过关铁律**：只有当你真正在真机上把硬件、环境、配置、代码、日志和原始产出全翻了一遍，确认毫无隐藏隐患且已榨干一切值得做的优化空间时，才允许只回复一行：`正常（当前进度与关键指标）。` 绝不输出一堆无意义的面板指标废话。"
     )
 
 
@@ -5521,6 +5717,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ins.add_argument("--spec", default="", help="Remote patrol_spec.json path (default: <remote-dir>/patrol_spec.json if present)")
     p_ins.add_argument("--local-spec", default="", help="Local patrol_spec.json path (overrides remote spec without uploading)")
     p_ins.add_argument("--samples", type=int, default=3, help="Latest sample previews per artifact (default: 3)")
+    p_ins.add_argument("--gpu-samples", type=int, default=5, help="Consecutive 1s on-machine nvidia-smi samples for median power/BW/util (default: 5)")
     p_ins.add_argument("--tail-lines", type=int, default=30, help="Log tail lines to include in JSON output (default: 30)")
     p_ins.add_argument("--timeout", type=float, default=45.0, help="SSH timeout seconds (default: 45)")
     p_ins.add_argument("--retry-delay", type=float, default=5.0, help="Retry delay if SSH hits 429 (default: 5)")

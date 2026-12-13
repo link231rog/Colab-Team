@@ -5299,12 +5299,12 @@ def test_colab_sync_config_diff_pace_cliff_packet_and_stratified_audit(tmp_path,
     assert saved["report"]["group_len"]["max_mean_ratio"] >= 6.0
     assert any(f["code"] == "data.group_length_cliff" for f in saved["evaluation"]["findings"])
 
-    # 3. `patrol-prompt` emits high-pressure Owner prompt + low-VRAM HOT_TUNE_RESUME summary is not "healthy"
+    # 3. `patrol-prompt` emits zero-checklist high-pressure direct-on-machine Owner prompt + low-VRAM & GPU-starved & slow-fallback detection
     rc_pp = cs.main(["patrol-prompt", "-s", "alice-b6-a100", "--task", "alice-b6", "--spec-file", str(spec_yaml)])
     assert rc_pp == 0
     pp_out = capsys.readouterr().out
     assert "alice-b6-a100" in pp_out
-    assert "不是看门狗" in pp_out and "不要等用户问" in pp_out
+    assert "绝不是看门狗" in pp_out and "有罪推定" in pp_out and "不要等用户问" in pp_out
     assert "--packet" in pp_out and "exp.yaml" in pp_out
 
     low_vram_rep = {
@@ -5317,6 +5317,55 @@ def test_colab_sync_config_diff_pace_cliff_packet_and_stratified_audit(tmp_path,
     ev_lv = cs.evaluate_inspect_report(low_vram_rep)
     assert ev_lv["recommended_decision"] == "HOT_TUNE_RESUME"
     assert "VRAM only 15% used" in ev_lv["summary"] and "healthy" not in ev_lv["summary"]
+
+    # 4. On-machine 5s GPU starvation (25% util, 6% mem_bw, 72/400W) + silent causal_conv1d slow-path fallback log
+    fb_dir = tmp_path / "b6_starved"
+    fb_dir.mkdir(parents=True)
+    (fb_dir / "run.log").write_text(
+        "WARNING: The fast path is not available because one of (causal_conv1d, fla) is None. Falling back to the naive implementation.\n"
+        "step=11 loss=0.42\n",
+        encoding="utf-8",
+    )
+    fb_probe = cs._build_inspect_probe_script(remote_dir=str(fb_dir), samples=1, gpu_samples=1)
+    rfb = subprocess.run([sys.executable, "-"], input=fb_probe, capture_output=True, text=True, timeout=20)
+    assert rfb.returncode == 0, rfb.stderr
+    fb_line = next(ln for ln in reversed(rfb.stdout.splitlines()) if cs.INSPECT_JSON_MARKER in ln)
+    fb_rep = json.loads(fb_line.split(cs.INSPECT_JSON_MARKER, 1)[1])
+    assert fb_rep["log"]["errors"]["slow_fallbacks"] >= 1
+    assert fb_rep["log"]["fallback_samples"]
+    fb_rep["gpus"] = [{
+        "name": "NVIDIA A100-SXM4-80GB",
+        "samples_n": 5,
+        "util_pct": 25.0,
+        "util_min": 24.0,
+        "util_max": 26.0,
+        "mem_util_pct": 6.0,
+        "vram_used_mib": 65000.0,
+        "vram_total_mib": 81920.0,
+        "power_w": 72.0,
+        "power_limit_w": 400.0,
+        "power_pct": 18.0,
+        "temp_c": 41.0,
+    }]
+    fb_rep["provenance"]["runtime_env"] = {
+        "python": "/content/venvs/hwc/bin/python",
+        "installed_kernels": ["torch", "triton"],
+        "missing_kernels": ["causal_conv1d", "fla"],
+        "tuning_env": {"HWC_SAMPLE_MAX_TOKENS": "8192"},
+        "job_pcpu": 100.0,
+    }
+    ev_fb = cs.evaluate_inspect_report(fb_rep)
+    fb_codes = {f["code"] for f in ev_fb["findings"]}
+    assert ev_fb["health"] == "warn"
+    assert ev_fb["recommended_decision"] == "HOT_TUNE_RESUME"
+    assert "gpu_starved_cpu_bound" in fb_codes
+    assert "silent_slow_path_fallback" in fb_codes
+
+    fb_fmt = cs.format_inspect_report(fb_rep, ev_fb, session="alice-b6-a100")
+    assert "mem_bw=6.0%" in fb_fmt and "72.0/400.0W" in fb_fmt
+    assert "missing=[causal_conv1d,fla]" in fb_fmt and "HWC_SAMPLE_MAX_TOKENS=8192" in fb_fmt
+    fb_pkt = cs.format_inspect_packet(fb_rep, ev_fb, session="alice-b6-a100")
+    assert "On-Machine GPU (5s med)" in fb_pkt and "Active Tuning Env" in fb_pkt and "causal_conv1d" in fb_pkt
 
 
 
