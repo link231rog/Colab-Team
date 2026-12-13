@@ -1,73 +1,66 @@
-# Experiment Pre-Flight & High-Pressure On-Machine Patrols
+# Experiment Pre-Flight, 30m Local Pull & Direct Patrols
 
-Patrols exist to **hunt down hidden defects, silent slow paths, environment flaws, and performance bottlenecks directly on the live machine — and fix or accelerate them immediately**. Never rely on Colab web panels, dashboard summaries, or fixed bug checklists as a substitute for interrogating the running VM.
+Goal: pull **real incremental data locally every 30m** and interrogate the **live VM** — never rely on dashboard summaries or fixed bug checklists.
 
-## 1. Pre-Flight Reality Check (Before Full Launch)
+## 1. Pre-Flight Reality Check (0-GPU + Pilot)
 
-1. **0-GPU Dataset & Contract Gate (`colab-sync audit-data`)**: Reconcile data, splits, and tokenizer before spending scarce GPU hours, and **read the printed real/decoded samples yourself** (pass `--audit-file ./data_audit.json` to `colab-sync launch` to block on `FAIL`):
+1. Run dataset & contract audit and read 3 real/decoded samples manually (`--audit-file` blocks `launch` on `FAIL`):
    ```bash
-   colab-sync audit-data ./data/train.jsonl \
-     --eval-dataset ./data/eval.jsonl --group-by auto \
-     --tokenizer <model_or_path> --max-seq-len <N> \
-     --out ./data_audit.json
+   colab-sync audit-data ./data/train.jsonl --eval-dataset ./data/eval.jsonl \
+     --group-by auto --tokenizer <model> --max-seq-len <N> --out ./data_audit.json
    ```
-2. **Parallel Short E2E Pilot**: While `colab-grab` queues for an 80G+ GPU, run a short E2E pilot on `L4`/`T4` (`<owner>-<task>-pilot` or `--dev-l4` when slots allow) covering the full loop (`train -> ckpt -> infer -> eval`) so obvious data, environment, and kernel bugs surface before scaling up.
-3. **Resumability, Logging & Off-Machine Persistence**: Set `PYTHONUNBUFFERED=1` (guard `.reconfigure()` with `hasattr` under `ipykernel`), wire mid-run evaluation alongside training logs, optionally emit a single startup `RESOLVED_CONFIG: {...}` JSON line and define `patrol_spec.json` (`expected_config`, artifact globs, baseline/gates), and launch detached with `colab-sync launch`:
+2. Parallel `<=10m` E2E `L4` pilot (`train -> ckpt -> infer -> eval`) while `G4` queues (`<task>-pilot` or `--dev-l4`).
+3. Launch with `PYTHONUNBUFFERED=1`, mid-run eval, optional `RESOLVED_CONFIG: {...}` log line, and `>=30m` HF sync:
    ```bash
-   colab-sync launch -s <owner>-<task> ./scripts/run_job.sh \
-     --remote-dir /content/<owner>-<task> \
-     --audit-file ./data_audit.json \
-     --sync-every 15 --sync-src /content/<owner>-<task>/runs \
-     --sync-dst hf://buckets/<org>/<bucket>/<owner>/<task>/runs
+   colab-sync launch -s <sess> ./run.sh --remote-dir /content/<task> \
+     --audit-file ./data_audit.json --sync-every 15 \
+     --sync-src /content/<task>/runs --sync-dst hf://buckets/<org>/<bkt>/<task>/runs
    ```
-   For short runs or before `yield`/`finish`, flush final artifacts with `colab-sync watch-sync --once`. Never put `colab stop` in exception/`finally` blocks.
 
-## 2. Direct-On-Machine Inspection (Ban Dashboard-Only Patrols)
+## 2. 30m Incremental Pull -> Local Measurement (`colab-sync pull`)
 
-> **Short-context & clean-shell discipline**: Inside long coding/research threads, run patrols in a **fresh short-context subagent** so remote loops stay fast and free of confirmation bias. Always invoke `colab ssh`, `colab sessions`, and `colab usage` as separate single commands (no outer `;`/`&&`/`|| true` chaining).
-
-Go **directly onto the running VM** via single-SSH `colab-sync inspect` (auto-retries SSH `429`; collects multi-second live GPU utilization, memory bandwidth, power vs TDP, VRAM, active-process Python interpreter kernels & non-secret tuning env vars, slow-path fallback log lines, config diff, pace/ETA, metrics, and raw output samples):
+Pull **new incremental files & rows locally at 0 CU** (HF/cloud store, or automatic VM REST proxy fallback / `--from-vm`; multi-GB weights excluded by default, add `--include-weights` if needed):
 
 ```bash
-# Direct on-machine probe + board health update
-colab-sync inspect -s <owner>-<task> --remote-dir /content/<owner>-<task> --update-board
+# Pull incremental data since last .pull_state.json watermark, inspect new rows/metrics, run optional local script
+colab-sync pull -s <sess> --dest ./local_results/<task> \
+  [--analyze-cmd "python3 ./scripts/check_delta.py"] --update-board
 
-# Full raw evidence packet (actual cmdline, active venv/kernels, multi-second GPU, spec diff, logs, raw samples)
-colab-sync inspect -s <owner>-<task> --packet --spec-file ./configs/experiment.yaml
+# Force VM proxy pull (skipping cloud sync wait) or trigger remote flush first:
+colab-sync pull -s <sess> --from-vm --dest ./local_results/<task>
+colab-sync pull -s <sess> --flush --dest ./local_results/<task>
 ```
 
-If SSH hits repeated `429`, verify no duplicate local tunnel (`ps aux | grep <sess>`) or fall back to `colab-sync exec -s <owner>-<task> --timeout 45 -f probe.py`. Empty SSH or `429` is an **unknown state** — never stop a VM on an unknown state.
+Outputs exact delta: `+new/~updated` files, `+bytes/+rows`, delta metric `min/mean/max/zero_rate`, `NaN/Inf`/parse-error/degenerate-repeat/empty-target checks, 3 newest delta samples, and `--analyze-cmd` status (`COLAB_PULL_DEST`, `COLAB_PULL_DELTA_JSON`, `COLAB_PULL_NEW_FILES`).
 
-## 3. Maximum-Pressure On-Machine Owner Patrol Prompt (Zero Fixed Checklists)
+## 3. Direct-On-Machine Probe (`colab-sync inspect`)
 
-**Never schedule passive "check if it's alive" prompts, and never hide behind a fixed list of known bugs or magic numbers.** Generate the session-bound prompt directly via CLI:
+Run single commands (`colab ssh`/`sessions`/`usage` without outer `;`/`&&`; use fresh short-context subagents in long threads):
 
 ```bash
-colab-sync patrol-prompt -s <owner>-<task> --spec-file ./configs/experiment.yaml
+colab-sync inspect -s <sess> --remote-dir /content/<task> --update-board
+colab-sync inspect -s <sess> --packet --spec-file ./configs/experiment.yaml
 ```
 
-Verbatim prompt for `schedule` / cron / subagent patrols:
+Collects 5s median GPU util/mem-BW/power/VRAM, active PID python venv/kernels/tuning env, log slow-path fallbacks, resolved config vs spec diff, pace/ETA, and raw sample previews. Unknown SSH/`429` (`colab-sync exec -s <sess> --timeout 45 -f probe.py`) is never cause to stop a VM.
 
-> 你是 `[<session>]`（任务 `<task>`，目录 `/content/<task>`）的唯一责任人（Owner），**绝不是看门狗，绝不准只看 Colab/本地面板糊弄过关**。你必须默认假设：此刻这台机器正在静默浪费算力、存在隐藏配置/环境/代码缺陷、或跑着严重次优的慢路径——**有罪推定，直到你在真机上拿出铁证推翻为止**。
-> 1. **直接上真机查底细**：先运行 `colab-sync inspect -s <session> --remote-dir /content/<task> --update-board`（必要时直接运行 `--packet --spec-file <yaml>` 或通过 SSH 直查机器上的进程、环境、日志与源码），严禁拿面板摘要或单秒截图当真相。
-> 2. **从第一性原理往死里拷问 4 件事（不准照着固定清单走过场）**：
->    - **真机硬件与进程**：连续多秒看真实 GPU 利用率、显存带宽、功耗、显存占用和 CPU 负载——硬件到底有没有真正打满？如果没打满或有明显空档，时间究竟卡死在哪个函数、哪个环节、哪段 I/O 或 CPU 调度上？
->    - **真机环境与生效配置**：检查跑实验那个真实 Python 环境里依赖和底层加速内核是否齐全、日志里有没有静默降级、进程实际生效的参数和环境变量有没有与实验设计偏离或残留旧的临时限流？
->    - **真实产出与指标质量**：直接打开最新结果文件和原始输入→输出样本，对照实验目标追问结果是不是真的有效、有没有静默损坏、分布异常或科学意义上的无效空转？
->    - **硬件与算力性价比**：当前卡型和调度方式对这个负载是不是严重吃亏？有没有立刻能落地的更快跑法？
-> 3. **查到问题立刻处置，严禁憋着等用户来问**：
->    - 凡是**确定性故障、静默降级、环境/配置错误，或任何不改变实验科学口径的性能优化**：不要等用户问，立刻查清根因、保全 checkpoint 后直接动手修/改/提速并重启验证，然后用最简短的几句话交代「发现的真问题 → 根因证据 → 已执行动作与实测变化」。
->    - 凡是**会改变实验语义的优化取舍**或**需要用户拍板的科学早停**：第一时间拿出量化对比和明确建议推送给用户，绝不拖延。
-> 4. **静默过关铁律**：只有当你真正在真机上把硬件、环境、配置、代码、日志和原始产出全翻了一遍，确认毫无隐藏隐患且已榨干一切值得做的优化空间时，才允许只回复一行：`正常（当前进度与关键指标）。` 绝不输出一堆无意义的面板指标废话。
+## 4. High-Pressure 30m Owner Patrol Prompt (`colab-sync patrol-prompt`)
 
-## 4. Operational Lifelines
+Generate verbatim prompt via CLI:
 
-- **Keep the scarce VM warm while fixing**: Kill only your own inner job PIDs; never call `colab stop` on code/data/OOM faults. If an offline fix requires a long non-GPU pause, flush outputs (`colab-sync watch-sync --once`), free VRAM, and run `colab-board yield <owner>-<task> --session <sess>` so you reclaim the exact warm VM when ready.
-- **Off-machine sync freshness**: Verify `last_sync.json` stays current and healthy (`ok: true`) on every long run; repair auth or restart `colab-sync watch-sync` immediately if stale or missing.
-- **ETA-aware VM rotation (`10h` remind → `11h` reserve/grab; `12h` PayG cliff)**:
-  - At `10h–11h`: remind only; do not grab a replacement yet.
-  - At `>=11h`: check remaining `ETA` first — if the run will finish cleanly before `12h` (`FINISH_IN_PLACE`), keep running in place with active off-machine sync; otherwise grab a replacement via `colab-grab <task> --roll-from <old_sess>`, pre-warm via `colab-sync sync-vm`, flush final `watch-sync`, and cut over.
-  - Keep the board updated quietly:
-    ```bash
-    colab-board progress <owner>-<task> --pct <0-100> --eta-min <rem_min> [--phase run|sync] [--stage "<stage>"] --health ok|warn|abort --health-note "<summary>"
-    ```
+```bash
+colab-sync patrol-prompt -s <sess> --dest ./local_results/<task> \
+  --analyze-cmd "python3 ./check_delta.py" --spec-file ./configs/experiment.yaml
+```
+
+> 你是 `[<session>]`（任务 `<task>`，目录 `/content/<task>`）的唯一责任人（Owner），**绝不是看门狗，更绝不准只看服务器状态或面板糊弄过关**。**数据才是唯一交付物**，默认有罪推定：此刻本地拉到的增量数据可能静默崩坏、训练/评测可能在无效空转、真机可能正在严重浪费算力或走次优慢路径，直到你用**本地真数据实测 + 真机硬核证据**推翻为止。
+> 1. **先把增量数据拉回本地实测（每 30 分钟必做）**：先执行 `colab-sync pull -s <session> --dest ./local_results/<task> --update-board`，用本地 Python/评测脚本直接实测这次**新增落盘的样本、分布、指标曲线与解析输出**——绝不拿远端摘要或旧缓存代替真实增量数据检验。
+> 2. **再直接上真机查底层状态**：执行 `colab-sync inspect -s <session> --remote-dir /content/<task> --update-board`（必要时加 `--packet --spec-file <yaml>` 或直接 SSH），连续多秒核查真机 GPU/显存带宽/功耗/CPU 是否真正打满、真实 Python 环境加速核与生效配置是否偏离实验设计、当前卡型与调度是否严重吃亏。
+> 3. **查到问题立刻处置（不要等用户问）**：确定性故障、数据/格式异常、静默降级或等价性能优化，保全 checkpoint 后立刻修/改/重跑（必要时止损）并简报「问题 → 根因证据 → 动作与实测对比」；会改写实验语义的优化或科学早停，立刻带量化 ROI 找用户拍板。
+> 4. **静默铁律**：只有当你既完成**本地增量数据实测**、又在**真机底层**验证零缺陷且无显著提速空间时，才只回复一行：`正常（增量产出与关键指标摘要）。` 绝不刷屏废话。
+
+## 5. Lifelines
+
+- **Fix warm**: Kill own inner PIDs only; for `>10m` pauses flush `watch-sync --once` + `colab-board yield`.
+- **Rotate at `10h->11h`**: `10h–11h` remind only (`AGE10h`); `>=11h` `FINISH_IN_PLACE` if done cleanly before `12h`, else `colab-grab --roll-from` + `sync-vm` + flush + cut over.
+- **Board updates**: `colab-board progress <task> --pct <0-100> --eta-min <min> --health ok|warn|abort --health-note "<summary>"`

@@ -79,7 +79,8 @@ colab-sync launch -s alice-sft-g4 ./scripts/setup_run.sh --audit-file ./data_aud
   --sync-every 15 --sync-src /content/alice-sft/runs --sync-dst hf://buckets/org/bucket/alice-sft/runs
 colab-sync inspect -s alice-sft-g4 --local-spec ./patrol_spec.json --update-board --save-report ./patrol.json
 colab-sync inspect -s alice-sft-g4 --packet --spec-file ./configs/exp.yaml   # Boundary First-Unit Red-Team Evidence Packet
-colab-sync patrol-prompt -s alice-sft-g4 --spec-file ./configs/exp.yaml      # High-pressure Owner Patrol Prompt for cron/schedules
+colab-sync pull -s alice-sft-g4 --dest ./local_results/alice-sft [--analyze-cmd "..."]  # 30m 0-CU incremental pull + local data measurement
+colab-sync patrol-prompt -s alice-sft-g4 --spec-file ./configs/exp.yaml      # High-pressure 30m pull + direct-VM Owner Patrol Prompt
 colab-sync exec -s alice-sft-g4 --timeout 45 -f probe.py   # Hard-timeout fallback on SSH 429
 colab-sync jit-load -s alice-sft-g4 --remote hf://buckets/org/cache/jit --pkg sglang  # Restore arch-keyed JIT cache
 colab-board progress alice-sft --pct 65 --eta-min 25 --stage "step 325/500"

@@ -28,7 +28,10 @@ from __future__ import annotations
 
 import argparse
 import base64
+import collections
 import concurrent.futures
+import datetime
+import email.utils
 import fnmatch
 import io
 import json
@@ -37,6 +40,7 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -113,11 +117,12 @@ DEFAULT_EXCLUDE_GLOBS = (
 )
 
 
-def _check_session_owner(session: str) -> str:
+def _check_session_owner(session: str, *, allow_team: bool = False, account: str = "") -> str:
+    del account  # reserved for callers passing explicit resolved account context
     sess = session.strip()
     if not sess or sess.startswith("-"):
         raise SystemExit(f"ERROR: invalid session name: {session!r}")
-    enforce = cb.is_shared_board() or os.environ.get("COLAB_BOARD_ENFORCE_OWNER") == "1"
+    enforce = (cb.is_shared_board() or os.environ.get("COLAB_BOARD_ENFORCE_OWNER") == "1") and not allow_team
     if enforce:
         owner = cb.parse_owner(sess)
         me = cb.resolve_current_owner(strict=True)
@@ -390,6 +395,26 @@ def _load_session_meta(sess: str, *, sessions_file: Path | None = None, account:
     }
 
 
+def _rest_proxy_get_bytes(
+    proxy_url: str,
+    proxy_token: str,
+    rel_path: str,
+    *,
+    timeout_sec: float = 10.0,
+) -> tuple[int, bytes]:
+    """GET raw bytes from a Colab runtime proxy using token auth."""
+    headers = {
+        "X-Colab-Runtime-Proxy-Token": proxy_token,
+        "X-Colab-Client-Agent": "colab-cli",
+    }
+    req = urllib.request.Request(f"{proxy_url.rstrip('/')}/{rel_path.lstrip('/')}", headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+            return int(getattr(resp, "status", 200)), resp.read()
+    except urllib.error.HTTPError as exc:
+        return int(exc.code), b""
+
+
 def _rest_proxy_get(
     proxy_url: str,
     proxy_token: str,
@@ -398,20 +423,14 @@ def _rest_proxy_get(
     timeout_sec: float = 10.0,
 ) -> tuple[int, str]:
     """GET a relative path from a Colab runtime proxy using token auth."""
-    headers = {
-        "X-Colab-Runtime-Proxy-Token": proxy_token,
-        "X-Colab-Client-Agent": "colab-cli",
-    }
-    req = urllib.request.Request(f"{proxy_url.rstrip('/')}/{rel_path.lstrip('/')}", headers=headers)
-    try:
-        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
-            raw = resp.read().decode("utf-8", errors="replace").lstrip()
-            if raw.startswith(")]}'"):
-                nl = raw.find("\n")
-                raw = raw[nl + 1 :] if nl >= 0 else raw[4:]
-            return int(getattr(resp, "status", 200)), raw
-    except urllib.error.HTTPError as exc:
-        return int(exc.code), ""
+    code, raw_bytes = _rest_proxy_get_bytes(proxy_url, proxy_token, rel_path, timeout_sec=timeout_sec)
+    if not raw_bytes:
+        return code, ""
+    raw = raw_bytes.decode("utf-8", errors="replace").lstrip()
+    if raw.startswith(")]}'"):
+        nl = raw.find("\n")
+        raw = raw[nl + 1 :] if nl >= 0 else raw[4:]
+    return code, raw
 
 
 def _probe_free_disk_gb_rest(
@@ -2416,6 +2435,943 @@ def cmd_sync_vm(args: argparse.Namespace) -> int:
     if args.wait:
         return _wait_sync_vm_rest(new_sess, status_file, account=new_acct)
     return 0
+
+
+# ---------------------------------------------------------------------------
+# Incremental Off-Machine / VM Pull + Local Delta Measurement (`pull`)
+# ---------------------------------------------------------------------------
+
+DEFAULT_PULL_WEIGHT_EXCLUDES = (
+    "*.safetensors",
+    "*.bin",
+    "*.pt",
+    "*.pth",
+    "*.ckpt",
+    "*.gguf",
+    "*.h5",
+    "*.hdf5",
+    "*.msgpack",
+    "*.onnx",
+    "*.ot",
+    "*.tar",
+    "*.tar.gz",
+    "*.tgz",
+    "*.zip",
+    "optimizer*",
+    "scheduler*",
+    "rng_state*",
+)
+
+DEFAULT_PULL_NOISE_EXCLUDES = (
+    ".pull_state.json",
+    ".pull_delta.json",
+    "*.pull_part",
+    "*.tmp",
+    "*.part",
+    "*.partial",
+    "*.lock",
+    "*.sqlite-wal",
+    "*.sqlite-shm",
+    "*.sqlite-journal",
+    "*.db-wal",
+    "*.db-shm",
+    "*.pyc",
+    "__pycache__/*",
+    "**/__pycache__/*",
+    "tmp/*",
+    "**/tmp/*",
+    "*.pid",
+    ".colab_*",
+)
+
+_PULL_STATE_FILE = ".pull_state.json"
+_PULL_DELTA_FILE = ".pull_delta.json"
+_PULL_TEXT_EXTS = frozenset({".jsonl", ".json", ".csv", ".tsv", ".log", ".txt", ".md"})
+_PULL_METRIC_KEYS = (
+    "reward",
+    "reward_mean",
+    "score",
+    "acc",
+    "accuracy",
+    "pass_at_1",
+    "f1",
+    "em",
+    "exact_match",
+    "correct",
+    "loss",
+    "train_loss",
+    "eval_loss",
+    "val_loss",
+    "kl",
+    "entropy",
+    "tokens",
+    "completion_tokens",
+    "prompt_tokens",
+    "latency",
+    "elapsed",
+    "elapsed_sec",
+)
+
+
+def _lookup_sync_entry(session: str = "", task_id: str = "") -> dict[str, Any]:
+    """Return matching entry from local `sync_status.json`, if present."""
+    try:
+        entries = cb.read_sync_cache()
+    except Exception:
+        return {}
+    if task_id and isinstance(entries.get(task_id), dict):
+        return dict(entries[task_id])
+    for rec in entries.values():
+        if not isinstance(rec, dict):
+            continue
+        if session and rec.get("session") == session:
+            return dict(rec)
+        if task_id and rec.get("task") == task_id:
+            return dict(rec)
+    return {}
+
+
+def _resolve_pull_source(
+    *,
+    session: str = "",
+    src: str = "",
+    from_vm: bool = False,
+    account: str = "",
+) -> tuple[str, str, str, str, dict[str, Any], str]:
+    """Resolve pull mode (`cloud|vm_proxy`), source URI/path, task_id, account, sync_entry, note."""
+    sess = session.strip()
+    task_id = _resolve_task_for_session(sess) if sess else ""
+    entry = _lookup_sync_entry(session=sess, task_id=task_id)
+    if not task_id and isinstance(entry.get("task"), str) and entry["task"]:
+        task_id = entry["task"]
+    sync_meta = entry.get("sync") if isinstance(entry.get("sync"), dict) else {}
+    acct = account.strip() or str(entry.get("account") or "").strip()
+    if not acct and sess:
+        acct = _resolve_sess_acct(sess, task_id=task_id)
+
+    clean_src = src.strip()
+    if from_vm:
+        if not sess:
+            raise SystemExit("ERROR: --from-vm requires -s <session>")
+        vm_src = _norm_remote_posix(clean_src) if clean_src else (str(sync_meta.get("src") or "").strip() or f"/content/{task_id or sess}")
+        return "vm_proxy", vm_src, task_id, acct, entry, ""
+
+    if clean_src:
+        return "cloud", _validate_remote_uri(clean_src), task_id, acct, entry, ""
+
+    cached_dst = str(sync_meta.get("dst") or "").strip()
+    if cached_dst:
+        return "cloud", _validate_remote_uri(cached_dst), task_id, acct, entry, ""
+
+    if sess:
+        vm_src = str(sync_meta.get("src") or "").strip() or f"/content/{task_id or sess}"
+        return (
+            "vm_proxy",
+            _norm_remote_posix(vm_src),
+            task_id,
+            acct,
+            entry,
+            "no remote --src or cached sync.dst; pulled directly via VM REST proxy",
+        )
+
+    raise SystemExit("ERROR: pass -s <session> or --src <hf://...|gs://...|s3://...|rclone:...>")
+
+
+def _parse_http_mtime(raw: str | None) -> float:
+    if not raw:
+        return 0.0
+    s = str(raw).strip()
+    try:
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        dt = datetime.datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        return dt.timestamp()
+    except Exception:
+        pass
+    try:
+        return email.utils.parsedate_to_datetime(s).timestamp()
+    except Exception:
+        return 0.0
+
+
+def _pull_from_vm_proxy(
+    sess: str,
+    remote_src: str,
+    dest: Path,
+    excludes: tuple[str, ...],
+    includes: tuple[str, ...],
+    *,
+    account: str = "",
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Pull incremental files directly from Colab runtime proxy `/api/contents` + `/files` (zero SSH)."""
+    proxy_url, proxy_tok, _ = _load_fresh_proxy_meta(sess, account=account, min_ttl_sec=1200.0)
+    src_abs = _norm_remote_posix(remote_src)
+    for pref in _UNPACKED_SYMLINK_PREFIXES:
+        if src_abs == pref or src_abs.startswith(pref + "/"):
+            raise SystemExit(f"ERROR: refusing to pull symlink cache dir '{src_abs}'")
+
+    api_root = src_abs.lstrip("/")
+    st, raw = _rest_proxy_get(
+        proxy_url,
+        proxy_tok,
+        f"api/contents/{urllib.parse.quote(api_root, safe='/')}?content=1",
+        timeout_sec=15.0,
+    )
+    if st != 200 or not raw:
+        raise SystemExit(f"ERROR: cannot read '{src_abs}' on '{sess}' via REST proxy (HTTP {st})")
+
+    root_data = json.loads(raw)
+    to_fetch: list[tuple[str, Path, int | None, float]] = []
+    skipped = 0
+    excluded = 0
+
+    def _wanted(name: str, rel: str) -> bool:
+        if includes:
+            return any(fnmatch.fnmatch(name, p) or fnmatch.fnmatch(rel, p) for p in includes) and not _matches_any_glob(
+                name, rel, excludes
+            )
+        return not _matches_any_glob(name, rel, excludes)
+
+    if root_data.get("type") == "file":
+        nm = str(root_data.get("name") or PurePosixPath(src_abs).name)
+        if _wanted(nm, nm):
+            to_fetch.append((api_root, dest / nm, root_data.get("size"), _parse_http_mtime(root_data.get("last_modified"))))
+        else:
+            excluded += 1
+    else:
+        queue: list[tuple[str, str]] = [(api_root, "")]
+        while queue:
+            cur_api, rel_dir = queue.pop(0)
+            cst, craw = _rest_proxy_get(
+                proxy_url,
+                proxy_tok,
+                f"api/contents/{urllib.parse.quote(cur_api, safe='/')}?content=1",
+                timeout_sec=15.0,
+            )
+            if cst != 200 or not craw:
+                raise SystemExit(f"ERROR: cannot list '/{cur_api}' on '{sess}' via REST proxy (HTTP {cst})")
+            cdata = json.loads(craw)
+            for item in cdata.get("content") or []:
+                nm = str(item.get("name") or "")
+                if not nm:
+                    continue
+                rel = f"{rel_dir}/{nm}" if rel_dir else nm
+                c_api = str(item.get("path") or f"{cur_api}/{nm}").lstrip("/")
+                if item.get("type") == "directory":
+                    if _matches_any_glob(nm, rel, excludes) or _matches_any_glob(nm, rel + "/*", excludes):
+                        excluded += 1
+                        continue
+                    queue.append((c_api, rel))
+                    continue
+                if not _wanted(nm, rel):
+                    excluded += 1
+                    continue
+                to_fetch.append((c_api, dest / rel, item.get("size"), _parse_http_mtime(item.get("last_modified"))))
+
+    downloaded = 0
+    bytes_fetched = 0
+    planned_paths: list[str] = []
+    for api_path, dst_path, est_size, rmtime in to_fetch:
+        if dst_path.is_file() and est_size is not None:
+            try:
+                lst = dst_path.stat()
+                if lst.st_size == int(est_size) and (rmtime <= 0 or abs(lst.st_mtime - rmtime) <= 2.0 or lst.st_mtime >= rmtime):
+                    skipped += 1
+                    continue
+            except OSError:
+                pass
+        planned_paths.append(dst_path.relative_to(dest).as_posix() if dest in dst_path.parents else dst_path.name)
+        if dry_run:
+            continue
+        f_code, data = _rest_proxy_get_bytes(
+            proxy_url,
+            proxy_tok,
+            f"files/{urllib.parse.quote(api_path.lstrip('/'), safe='/')}",
+            timeout_sec=120.0,
+        )
+        if f_code != 200:
+            raise SystemExit(f"ERROR: failed downloading '/{api_path}' from '{sess}' (HTTP {f_code})")
+        dst_path.parent.mkdir(parents=True, exist_ok=True)
+        part = dst_path.with_name(f".{dst_path.name}.pull_part")
+        part.write_bytes(data)
+        if rmtime > 0:
+            os.utime(part, (rmtime, rmtime))
+        os.replace(part, dst_path)
+        downloaded += 1
+        bytes_fetched += len(data)
+
+    return {
+        "backend": "vm_proxy",
+        "command": [f"GET {proxy_url}/api/contents/{api_root}"],
+        "downloaded": downloaded,
+        "skipped": skipped,
+        "excluded": excluded,
+        "bytes_fetched": bytes_fetched,
+        "planned_files": planned_paths[:20],
+        "output": "",
+    }
+
+
+def _pull_from_cloud_uri(
+    src_uri: str,
+    dest: Path,
+    excludes: tuple[str, ...],
+    includes: tuple[str, ...],
+    *,
+    dry_run: bool = False,
+    timeout: float = 300.0,
+) -> dict[str, Any]:
+    """Pull incremental artifacts locally from HF Buckets/Repos, GCS, S3, or rclone."""
+    cmd: list[str]
+    backend = "rclone"
+    if src_uri.startswith("hf://buckets/"):
+        hf_bin = shutil.which("hf")
+        if not hf_bin:
+            raise SystemExit("ERROR: local `hf` CLI not found (install huggingface_hub >= 1.0)")
+        backend = "hf_buckets"
+        cmd = [hf_bin, "buckets", "sync", src_uri, str(dest), "--no-delete"]
+        for inc in includes:
+            cmd.extend(["--include", inc])
+        for ex in excludes:
+            cmd.extend(["--exclude", ex])
+        if dry_run:
+            cmd.append("--dry-run")
+    elif (hf_repo := _parse_hf_repo_uri(src_uri)) is not None:
+        hf_bin = shutil.which("hf")
+        if not hf_bin:
+            raise SystemExit("ERROR: local `hf` CLI not found (install huggingface_hub >= 1.0)")
+        repo_type, repo_id, subpath = hf_repo
+        backend = f"hf_{repo_type}"
+        cmd = [hf_bin, "download", repo_id, "--repo-type", repo_type, "--local-dir", str(dest)]
+        if subpath != ".":
+            cmd.extend(["--include", f"{subpath}/*"])
+        for inc in includes:
+            cmd.extend(["--include", inc])
+        for ex in excludes:
+            cmd.extend(["--exclude", ex])
+        if dry_run:
+            cmd.append("--dry-run")
+    elif src_uri.startswith("gs://"):
+        gcloud_bin = shutil.which("gcloud")
+        if not gcloud_bin:
+            raise SystemExit("ERROR: local `gcloud` CLI not found for gs:// pull")
+        backend = "gcs"
+        ex_regex = "|".join(re.escape(p).replace(r"\*\*", ".*").replace(r"\*", "[^/]*") for p in excludes)
+        cmd = [gcloud_bin, "storage", "rsync", "-r", f"--exclude=({ex_regex})$", src_uri, str(dest)]
+        if dry_run:
+            cmd.append("--dry-run")
+    elif src_uri.startswith("s3://"):
+        rclone_bin = shutil.which("rclone")
+        aws_bin = shutil.which("aws")
+        if rclone_bin:
+            backend = "rclone_s3"
+            cmd = [rclone_bin, "copy", src_uri, str(dest)]
+            for ex in excludes:
+                cmd.extend(["--exclude", ex])
+            for inc in includes:
+                cmd.extend(["--include", inc])
+            if dry_run:
+                cmd.append("--dry-run")
+        elif aws_bin:
+            backend = "aws_s3"
+            cmd = [aws_bin, "s3", "sync", src_uri, str(dest)]
+            for ex in excludes:
+                cmd.extend(["--exclude", ex])
+            for inc in includes:
+                cmd.extend(["--include", inc])
+            if dry_run:
+                cmd.append("--dry-run")
+        else:
+            raise SystemExit("ERROR: neither `rclone` nor `aws` CLI found for s3:// pull")
+    else:
+        rclone_bin = shutil.which("rclone")
+        if not rclone_bin:
+            raise SystemExit("ERROR: local `rclone` CLI not found")
+        backend = "rclone"
+        cmd = [rclone_bin, "copy", src_uri, str(dest)]
+        for ex in excludes:
+            cmd.extend(["--exclude", ex])
+        for inc in includes:
+            cmd.extend(["--include", inc])
+        if dry_run:
+            cmd.append("--dry-run")
+
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    out = (r.stdout or "").strip()
+    err = (r.stderr or "").strip()
+    if r.returncode != 0:
+        raise SystemExit(f"ERROR: local pull via `{cmd[0]}` failed (rc={r.returncode}): {err or out}")
+    return {
+        "backend": backend,
+        "command": cmd,
+        "output": out[-1500:] if out else "",
+    }
+
+
+def _pull_text_val(obj: dict[str, Any], keys: tuple[str, ...]) -> str:
+    for k in keys:
+        if k in obj and obj[k] is not None:
+            v = obj[k]
+            if isinstance(v, (dict, list)):
+                s = json.dumps(v, ensure_ascii=False)
+            else:
+                s = str(v)
+            if s.strip():
+                return s.strip()
+    return ""
+
+
+def _pull_is_degen(text: str) -> bool:
+    s = str(text or "").strip()
+    if len(s) < 60:
+        return False
+    if re.search(r"(.)\1{24,}", s):
+        return True
+    toks = s.split()
+    if len(toks) >= 24:
+        grams = [tuple(toks[i : i + 4]) for i in range(len(toks) - 3)]
+        if grams and (len(set(grams)) / len(grams)) < 0.25:
+            return True
+    return False
+
+
+def _pull_has_nonfinite(val: Any) -> bool:
+    if isinstance(val, float):
+        return math.isnan(val) or math.isinf(val)
+    if isinstance(val, dict):
+        return any(_pull_has_nonfinite(v) for v in val.values())
+    if isinstance(val, list):
+        return any(_pull_has_nonfinite(v) for v in val[:50])
+    return False
+
+
+def _pull_trunc_str(s: Any, limit: int = 160) -> str:
+    txt = re.sub(r"\s+", " ", str(s or "")).strip()
+    return txt if len(txt) <= limit else (txt[: limit - 1] + "…")
+
+
+def analyze_local_pull_delta(
+    dest: Path,
+    prev_state: dict[str, Any] | None,
+    *,
+    samples_n: int = 3,
+    max_scan_rows: int = 5000,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Compare local `dest` against previous `.pull_state.json`, inspect only new delta lines/rows, return `(delta_report, next_state)`."""
+    prev_files = (prev_state.get("files") if isinstance(prev_state, dict) else {}) or {}
+    prev_count = int((prev_state.get("pull_count") if isinstance(prev_state, dict) else 0) or 0)
+
+    new_files: list[dict[str, Any]] = []
+    updated_files: list[dict[str, Any]] = []
+    unchanged_count = 0
+    total_files = 0
+    total_bytes = 0
+    delta_bytes = 0
+    delta_rows = 0
+
+    structured_rows = 0
+    parse_errors = 0
+    nonfinite_count = 0
+    empty_targets = 0
+    degenerate_repeats = 0
+    dup_seen: collections.Counter[str] = collections.Counter()
+    metric_vals: dict[str, list[float]] = collections.defaultdict(list)
+    log_error_samples: list[str] = []
+    delta_samples: list[dict[str, str]] = []
+    next_files: dict[str, dict[str, Any]] = {}
+
+    if dest.exists():
+        all_paths = sorted(p for p in dest.rglob("*") if p.is_file())
+    else:
+        all_paths = []
+
+    for fp in all_paths:
+        rel = fp.relative_to(dest).as_posix()
+        name = fp.name
+        if name in (_PULL_STATE_FILE, _PULL_DELTA_FILE) or name.endswith(".pull_part"):
+            continue
+        if any(part.startswith(".hf") or part == "__pycache__" for part in fp.relative_to(dest).parts[:-1]):
+            continue
+        try:
+            st = fp.stat()
+        except OSError:
+            continue
+
+        cur_sz = int(st.st_size)
+        cur_mt = round(float(st.st_mtime), 3)
+        total_files += 1
+        total_bytes += cur_sz
+
+        prev_rec = prev_files.get(rel) if isinstance(prev_files.get(rel), dict) else None
+        prev_sz = int((prev_rec.get("size") if prev_rec else 0) or 0)
+        prev_mt = float((prev_rec.get("mtime") if prev_rec else 0.0) or 0.0)
+        prev_lines = int((prev_rec.get("lines") if prev_rec else 0) or 0)
+
+        is_new = prev_rec is None
+        is_changed = (not is_new) and (cur_sz != prev_sz or abs(cur_mt - prev_mt) > 1.0)
+        cur_lines = prev_lines
+
+        ext = fp.suffix.lower()
+        file_new_rows = 0
+        if (is_new or is_changed) and ext in _PULL_TEXT_EXTS and cur_sz <= 64 * 1024 * 1024:
+            try:
+                raw_lines = fp.read_text(encoding="utf-8", errors="ignore").splitlines()
+            except OSError:
+                raw_lines = []
+            cur_lines = len(raw_lines)
+            if not is_new and cur_sz >= prev_sz and 0 < prev_lines <= cur_lines:
+                scan_lines = raw_lines[prev_lines:]
+            else:
+                scan_lines = raw_lines
+            if len(scan_lines) > max_scan_rows:
+                scan_lines = scan_lines[-max_scan_rows:]
+            file_new_rows = len(scan_lines)
+            delta_rows += file_new_rows
+
+            if ext == ".jsonl":
+                for ln in scan_lines:
+                    s = ln.strip()
+                    if not s:
+                        continue
+                    try:
+                        obj = json.loads(s)
+                    except Exception:
+                        parse_errors += 1
+                        continue
+                    if not isinstance(obj, dict):
+                        continue
+                    structured_rows += 1
+                    if _pull_has_nonfinite(obj):
+                        nonfinite_count += 1
+                    ptxt = _pull_text_val(obj, ("prompt", "question", "instruction", "input", "query", "problem"))
+                    ttxt = _pull_text_val(obj, ("response", "output", "completion", "answer", "target", "prediction", "solution"))
+                    if not ttxt and any(k in obj for k in ("response", "output", "completion", "answer", "target", "prediction")):
+                        empty_targets += 1
+                    if _pull_is_degen(ttxt):
+                        degenerate_repeats += 1
+                    sig = f"{ptxt[:120]}||{ttxt[:160]}" if (ptxt or ttxt) else s[:180]
+                    dup_seen[sig] += 1
+                    for mk, mv in obj.items():
+                        kl = str(mk).strip().lower()
+                        if kl in _PULL_METRIC_KEYS and isinstance(mv, (int, float)):
+                            fv = float(mv)
+                            if not (math.isnan(fv) or math.isinf(fv)):
+                                metric_vals[kl].append(fv)
+                        elif kl in ("correct", "passed", "ok", "success") and isinstance(mv, bool):
+                            metric_vals[kl].append(1.0 if mv else 0.0)
+                    if samples_n > 0:
+                        preview_bits = [f"file={rel}"]
+                        if ptxt:
+                            preview_bits.append(f"in={_pull_trunc_str(ptxt, 90)}")
+                        if ttxt:
+                            preview_bits.append(f"out={_pull_trunc_str(ttxt, 110)}")
+                        for mk in ("reward", "reward_mean", "score", "correct", "loss"):
+                            if mk in obj:
+                                preview_bits.append(f"{mk}={obj[mk]!r}")
+                        if len(preview_bits) == 1:
+                            preview_bits.append(_pull_trunc_str(s, 150))
+                        delta_samples.append({"file": rel, "preview": " | ".join(preview_bits)})
+            elif ext == ".json":
+                try:
+                    jobj = json.loads("\n".join(raw_lines))
+                    items = jobj if isinstance(jobj, list) else ([jobj] if isinstance(jobj, dict) else [])
+                    for it in items[-max_scan_rows:]:
+                        if not isinstance(it, dict):
+                            continue
+                        structured_rows += 1
+                        if _pull_has_nonfinite(it):
+                            nonfinite_count += 1
+                        for mk, mv in it.items():
+                            kl = str(mk).strip().lower()
+                            if kl in _PULL_METRIC_KEYS and isinstance(mv, (int, float)):
+                                fv = float(mv)
+                                if not (math.isnan(fv) or math.isinf(fv)):
+                                    metric_vals[kl].append(fv)
+                        if samples_n > 0:
+                            delta_samples.append({"file": rel, "preview": f"file={rel} | {_pull_trunc_str(json.dumps(it, ensure_ascii=False), 160)}"})
+                except Exception:
+                    parse_errors += 1
+            elif ext in (".csv", ".tsv"):
+                sep = "\t" if ext == ".tsv" else ","
+                nonempty = [ln for ln in scan_lines if ln.strip()]
+                if not is_new:
+                    file_new_rows = len(nonempty)
+                elif nonempty:
+                    file_new_rows = max(0, len(nonempty) - 1)
+                if ext == ".csv" and scan_lines and samples_n > 0:
+                    delta_samples.append({"file": rel, "preview": f"file={rel} | {_pull_trunc_str(scan_lines[-1], 160)}"})
+                del sep
+            else:
+                for ln in scan_lines:
+                    if re.search(r"(CUDA out of memory|OutOfMemoryError|RuntimeError:|Traceback \(most recent call last\)|NaN|inf\b)", ln, re.I):
+                        if len(log_error_samples) < 5:
+                            log_error_samples.append(f"{rel}: {_pull_trunc_str(ln, 150)}")
+
+        next_files[rel] = {"size": cur_sz, "mtime": cur_mt, "lines": cur_lines}
+        if is_new:
+            delta_bytes += cur_sz
+            new_files.append({"path": rel, "bytes": cur_sz, "new_rows": file_new_rows})
+        elif is_changed:
+            diff_b = max(0, cur_sz - prev_sz)
+            delta_bytes += diff_b
+            updated_files.append({"path": rel, "prev_bytes": prev_sz, "bytes": cur_sz, "delta_bytes": diff_b, "new_rows": file_new_rows})
+        else:
+            unchanged_count += 1
+
+    metric_summary: dict[str, dict[str, Any]] = {}
+    for mk, vals in sorted(metric_vals.items()):
+        if not vals:
+            continue
+        zeros = sum(1 for v in vals if abs(v) < 1e-12)
+        metric_summary[mk] = {
+            "count": len(vals),
+            "min": round(min(vals), 4),
+            "mean": round(sum(vals) / len(vals), 4),
+            "max": round(max(vals), 4),
+            "last": round(vals[-1], 4),
+            "zero_rate": round(zeros / len(vals), 4),
+        }
+
+    dup_extra = sum(max(0, c - 1) for c in dup_seen.values())
+    kept_samples = delta_samples[-samples_n:] if samples_n > 0 else []
+
+    delta_report = {
+        "pull_count": prev_count + 1,
+        "new_files": new_files,
+        "updated_files": updated_files,
+        "unchanged_files": unchanged_count,
+        "total_files": total_files,
+        "total_bytes": total_bytes,
+        "delta_bytes": delta_bytes,
+        "delta_rows": delta_rows,
+        "structured_rows": structured_rows,
+        "parse_errors": parse_errors,
+        "nonfinite_count": nonfinite_count,
+        "empty_target_count": empty_targets,
+        "degenerate_repeat_count": degenerate_repeats,
+        "exact_duplicate_rate": round(dup_extra / structured_rows, 4) if structured_rows >= 2 else 0.0,
+        "metric_summary": metric_summary,
+        "log_error_samples": log_error_samples,
+        "samples": kept_samples,
+    }
+    next_state = {
+        "version": 1,
+        "last_pull_at": round(time.time(), 3),
+        "pull_count": prev_count + 1,
+        "files": next_files,
+    }
+    return delta_report, next_state
+
+
+def evaluate_pull_report(report: dict[str, Any]) -> dict[str, Any]:
+    """Evaluate local pulled incremental data quality & freshness -> `(ok|warn|abort)`."""
+    findings: list[dict[str, str]] = []
+
+    def add(sev: str, code: str, msg: str) -> None:
+        findings.append({"severity": sev, "code": code, "message": msg})
+
+    fresh = report.get("sync_freshness") if isinstance(report.get("sync_freshness"), dict) else {}
+    if fresh.get("alive") and fresh.get("sync_ok") is False and fresh.get("detail"):
+        add("warn", "remote_sync_error", f"remote watch-sync reported error: {fresh['detail']}")
+    age_min = fresh.get("sync_age_min")
+    if fresh.get("alive") and isinstance(age_min, (int, float)) and age_min > 35.0:
+        add("warn", "remote_sync_stale", f"remote last_ok sync is {age_min:.0f}m old (>35m) — pull may lag live VM")
+
+    delta = report.get("delta") if isinstance(report.get("delta"), dict) else {}
+    n_new = len(delta.get("new_files") or [])
+    n_upd = len(delta.get("updated_files") or [])
+    pull_cnt = int(delta.get("pull_count") or 1)
+    tot_files = int(delta.get("total_files") or 0)
+
+    if tot_files == 0 and not report.get("dry_run"):
+        add("warn", "empty_pull", "no files landed in local destination")
+    elif pull_cnt > 1 and n_new == 0 and n_upd == 0 and not report.get("dry_run"):
+        add("warn", "no_new_incremental_data", "0 new/updated files since previous pull — check if job or watch-sync stalled")
+
+    srows = int(delta.get("structured_rows") or 0)
+    perr = int(delta.get("parse_errors") or 0)
+    if perr > 0:
+        prate = perr / max(1, srows + perr)
+        add("abort" if (srows + perr >= 5 and prate >= 0.05) else "warn", "delta_parse_errors", f"{perr} malformed JSON/JSONL row(s) in incremental data")
+
+    nf = int(delta.get("nonfinite_count") or 0)
+    if nf > 0:
+        add("abort", "delta_nonfinite", f"{nf} NaN/Inf value(s) in newly pulled rows")
+
+    degen = int(delta.get("degenerate_repeat_count") or 0)
+    if degen > 0 and srows > 0:
+        dr = degen / srows
+        add("abort" if (srows >= 5 and dr >= 0.20) else "warn", "delta_degenerate_repeat", f"{degen}/{srows} new rows show degenerate repetition")
+
+    empty_t = int(delta.get("empty_target_count") or 0)
+    if empty_t > 0 and srows > 0:
+        er = empty_t / srows
+        add("abort" if (srows >= 5 and er >= 0.25) else "warn", "delta_empty_targets", f"{empty_t}/{srows} new rows have empty outputs/responses")
+
+    dup_r = float(delta.get("exact_duplicate_rate") or 0.0)
+    if srows >= 10 and dup_r >= 0.50:
+        add("warn", "delta_high_duplicates", f"{dup_r * 100:.0f}% exact duplicate rows in incremental batch")
+
+    msum = delta.get("metric_summary") if isinstance(delta.get("metric_summary"), dict) else {}
+    for rk in ("reward", "reward_mean", "score", "acc", "accuracy", "correct"):
+        minfo = msum.get(rk)
+        if isinstance(minfo, dict) and int(minfo.get("count") or 0) >= 10 and float(minfo.get("zero_rate") or 0.0) >= 1.0:
+            add("abort", "delta_zero_reward", f"{rk}=0 across all {minfo['count']} new rows (verifier or data broken)")
+            break
+
+    lerrs = delta.get("log_error_samples") or []
+    if lerrs:
+        add("warn", "delta_log_errors", f"new error line(s) in pulled logs: {lerrs[0]}")
+
+    an = report.get("analyze") if isinstance(report.get("analyze"), dict) else {}
+    if an.get("ran") and int(an.get("returncode") or 0) != 0:
+        add("abort", "analyze_cmd_failed", f"local analyzer exited rc={an.get('returncode')}: {_pull_trunc_str(an.get('stderr') or an.get('stdout') or '', 120)}")
+
+    sevs = {f["severity"] for f in findings}
+    if "abort" in sevs:
+        health, rec = "abort", "ABORT_OR_FIX"
+    elif "warn" in sevs:
+        health, rec = "warn", "INSPECT"
+    else:
+        health, rec = "ok", "KEEP"
+
+    bits: list[str] = [f"+{n_new}new/{n_upd}upd ({int(delta.get('delta_bytes') or 0) / 1024:.1f}KiB)"]
+    if delta.get("delta_rows"):
+        bits.append(f"+{delta['delta_rows']}rows")
+    for mk in ("reward", "reward_mean", "score", "acc", "accuracy", "loss"):
+        if mk in msum:
+            bits.append(f"{mk}={msum[mk]['mean']:.3g}")
+            break
+    if findings:
+        bits.append("; ".join(f["message"] for f in findings[:2]))
+
+    return {
+        "health": health,
+        "recommended_decision": rec,
+        "findings": findings,
+        "summary": " | ".join(bits)[:180],
+    }
+
+
+def format_pull_report(report: dict[str, Any], evaluation: dict[str, Any]) -> str:
+    health = str(evaluation.get("health") or "ok").upper()
+    delta = report.get("delta") if isinstance(report.get("delta"), dict) else {}
+    n_new = delta.get("new_files") or []
+    n_upd = delta.get("updated_files") or []
+    header = (
+        f"PULL [{health}] mode={report.get('mode')} src={report.get('source')} -> {report.get('dest')} | "
+        f"+{len(n_new)} new, {len(n_upd)} updated (+{int(delta.get('delta_bytes') or 0) / 1024:.1f} KiB, "
+        f"+{int(delta.get('delta_rows') or 0)} rows, total={delta.get('total_files', 0)} files)"
+    )
+    lines = [header]
+    if n_new or n_upd:
+        changed = [f"+{f['path']} ({f['new_rows']}r)" for f in n_new[:6]] + [
+            f"~{f['path']} (+{f['new_rows']}r)" for f in n_upd[:6]
+        ]
+        lines.append("Changed: " + ", ".join(changed))
+    msum = delta.get("metric_summary") if isinstance(delta.get("metric_summary"), dict) else {}
+    if msum:
+        mb = [
+            f"{k}: mean={v['mean']:.4g} [{v['min']:.4g}..{v['max']:.4g}] (n={v['count']}, z={v['zero_rate']*100:.0f}%)"
+            for k, v in list(msum.items())[:6]
+        ]
+        lines.append("Delta metrics: " + " | ".join(mb))
+    for sm in (delta.get("samples") or [])[:3]:
+        lines.append("Sample: " + sm.get("preview", ""))
+    an = report.get("analyze") if isinstance(report.get("analyze"), dict) else {}
+    if an.get("ran"):
+        lines.append(f"Analyze rc={an.get('returncode')}: {_pull_trunc_str(an.get('stdout') or an.get('stderr') or '(no output)', 240)}")
+    for f in evaluation.get("findings") or []:
+        lines.append(f"[{f['severity'].upper()}] ({f['code']}) {f['message']}")
+    return "\n".join(lines)
+
+
+def cmd_pull(args: argparse.Namespace) -> int:
+    """Pull incremental experiment outputs locally (0-CU cloud store or VM proxy) and run real delta measurements."""
+    sess = (args.session or "").strip()
+    if sess:
+        sess = _check_session_owner(sess, allow_team=bool(getattr(args, "allow_team", False)))
+    mode, resolved_src, task_id, acct, sync_entry, fallback_note = _resolve_pull_source(
+        session=sess,
+        src=str(args.src or ""),
+        from_vm=bool(getattr(args, "from_vm", False)),
+        account=str(getattr(args, "account", "") or ""),
+    )
+
+    dest_raw = (args.dest or "").strip()
+    if not dest_raw:
+        label = re.sub(r"[^A-Za-z0-9_.-]+", "_", (task_id or sess or "default").strip()) or "default"
+        dest_raw = f"./local_results/{label}"
+    dest = Path(dest_raw).expanduser().resolve()
+
+    probe_dir = dest if dest.exists() else dest.parent
+    probe_dir.mkdir(parents=True, exist_ok=True)
+    min_free_gb = max(0.0, float(args.min_free_gb))
+    if min_free_gb > 0:
+        du = shutil.disk_usage(probe_dir)
+        free_gb = du.free / (1024**3)
+        if free_gb < min_free_gb:
+            print(f"ERROR: local disk free {free_gb:.1f} GiB < --min-free-gb {min_free_gb:g} GiB at {dest}", file=sys.stderr)
+            return 2
+
+    if getattr(args, "flush", False) and mode == "cloud" and sess:
+        sync_meta = sync_entry.get("sync") if isinstance(sync_entry.get("sync"), dict) else {}
+        vm_src = str(sync_meta.get("src") or "").strip()
+        if vm_src:
+            f_rc, f_msg = _start_watch_sync(
+                sess=sess,
+                src=vm_src,
+                dst=resolved_src,
+                every_min=15.0,
+                remote_dir=f"/content/{task_id or sess}",
+                once=True,
+                account=acct,
+                retry_delay=float(args.retry_delay),
+            )
+            if f_rc != 0:
+                print(f"WARNING: --flush remote watch-sync failed: {f_msg}", file=sys.stderr)
+
+    state_file = dest / _PULL_STATE_FILE
+    prev_state: dict[str, Any] = {}
+    if state_file.is_file():
+        try:
+            loaded_st = json.loads(state_file.read_text(encoding="utf-8"))
+            if isinstance(loaded_st, dict):
+                prev_state = loaded_st
+        except Exception:
+            prev_state = {}
+
+    dest.mkdir(parents=True, exist_ok=True)
+    excludes: list[str] = list(DEFAULT_PULL_NOISE_EXCLUDES)
+    if not bool(getattr(args, "include_weights", False)):
+        excludes.extend(DEFAULT_PULL_WEIGHT_EXCLUDES)
+    excludes.extend(e.strip() for e in (getattr(args, "exclude", None) or []) if e.strip())
+    includes = tuple(i.strip() for i in (getattr(args, "include", None) or []) if i.strip())
+
+    if mode == "vm_proxy":
+        transfer = _pull_from_vm_proxy(
+            sess,
+            resolved_src,
+            dest,
+            tuple(excludes),
+            includes,
+            account=acct,
+            dry_run=bool(args.dry_run),
+        )
+    else:
+        transfer = _pull_from_cloud_uri(
+            resolved_src,
+            dest,
+            tuple(excludes),
+            includes,
+            dry_run=bool(args.dry_run),
+            timeout=float(args.timeout),
+        )
+
+    if args.dry_run:
+        delta, next_state = (
+            {
+                "pull_count": int(prev_state.get("pull_count") or 0),
+                "new_files": [],
+                "updated_files": [],
+                "unchanged_files": 0,
+                "total_files": 0,
+                "total_bytes": 0,
+                "delta_bytes": 0,
+                "delta_rows": 0,
+                "structured_rows": 0,
+                "parse_errors": 0,
+                "nonfinite_count": 0,
+                "empty_target_count": 0,
+                "degenerate_repeat_count": 0,
+                "exact_duplicate_rate": 0.0,
+                "metric_summary": {},
+                "log_error_samples": [],
+                "samples": [],
+            },
+            prev_state,
+        )
+    else:
+        delta, next_state = analyze_local_pull_delta(
+            dest,
+            prev_state,
+            samples_n=max(0, int(args.samples)),
+            max_scan_rows=max(100, int(args.max_scan_rows)),
+        )
+        delta_path = dest / _PULL_DELTA_FILE
+        delta_path.write_text(json.dumps(delta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        state_tmp = dest / f"{_PULL_STATE_FILE}.tmp.{os.getpid()}"
+        state_tmp.write_text(json.dumps(next_state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        os.replace(state_tmp, state_file)
+
+    analyze_info: dict[str, Any] = {"ran": False, "returncode": 0, "stdout": "", "stderr": ""}
+    analyze_cmd = str(getattr(args, "analyze_cmd", "") or "").strip()
+    if analyze_cmd and not args.dry_run:
+        a_env = dict(os.environ)
+        a_env["COLAB_PULL_DEST"] = str(dest)
+        a_env["COLAB_PULL_SESSION"] = sess
+        a_env["COLAB_PULL_TASK"] = task_id or sess
+        a_env["COLAB_PULL_DELTA_JSON"] = str(dest / _PULL_DELTA_FILE)
+        a_env["COLAB_PULL_NEW_FILES"] = "\n".join(
+            [f["path"] for f in delta.get("new_files") or []] + [f["path"] for f in delta.get("updated_files") or []]
+        )
+        ar = subprocess.run(analyze_cmd, shell=True, cwd=str(dest), env=a_env, capture_output=True, text=True, timeout=float(args.timeout))
+        analyze_info = {
+            "ran": True,
+            "cmd": analyze_cmd,
+            "returncode": ar.returncode,
+            "stdout": (ar.stdout or "").strip()[-2000:],
+            "stderr": (ar.stderr or "").strip()[-1000:],
+        }
+
+    sync_meta = sync_entry.get("sync") if isinstance(sync_entry.get("sync"), dict) else {}
+    ok_ts = float(sync_meta.get("last_ok_at") or 0.0)
+    sync_freshness = {
+        "alive": bool(sync_entry.get("alive")),
+        "sync_ok": (sync_meta.get("status") == "ok") if sync_meta.get("status") else None,
+        "sync_age_min": round((time.time() - ok_ts) / 60.0, 1) if ok_ts > 0 else None,
+        "detail": str(sync_meta.get("detail") or ""),
+    }
+
+    report = {
+        "utc_time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "session": sess,
+        "task": task_id,
+        "mode": mode,
+        "source": resolved_src,
+        "dest": str(dest),
+        "dry_run": bool(args.dry_run),
+        "note": fallback_note,
+        "sync_freshness": sync_freshness,
+        "transfer": transfer,
+        "delta": delta,
+        "analyze": analyze_info,
+    }
+    evaluation = evaluate_pull_report(report)
+
+    if getattr(args, "update_board", False) and (task_id or sess):
+        try:
+            cb.update_task_health(
+                task_id or sess,
+                health=evaluation["health"],
+                health_note=f"pull: {evaluation['summary']}",
+                session=sess,
+            )
+        except Exception:
+            pass
+
+    if getattr(args, "json", False):
+        print(json.dumps({"report": report, "evaluation": evaluation}, ensure_ascii=False, indent=2))
+    else:
+        if fallback_note:
+            print(f"NOTE: {fallback_note}", file=sys.stderr)
+        print(format_pull_report(report, evaluation))
+        if args.dry_run and transfer.get("output"):
+            print(transfer["output"])
+    return 0 if evaluation["health"] != "abort" else 1
 
 
 # ---------------------------------------------------------------------------
@@ -4606,24 +5562,25 @@ def build_patrol_prompt(
     task_id: str = "",
     spec_file: str = "",
     remote_dir: str = "",
+    local_dest: str = "",
+    analyze_cmd: str = "",
 ) -> str:
-    """Return a zero-checklist, maximum-pressure, direct-on-machine Owner Patrol Prompt."""
+    """Return a zero-checklist, maximum-pressure 30m incremental pull + direct on-machine Owner Patrol Prompt."""
     tid = task_id or session
     rdir = remote_dir or f"/content/{tid}"
+    dest = local_dest or f"./local_results/{tid}"
     spec_flag = f" --spec-file {shlex.quote(spec_file)}" if spec_file else ""
+    analyze_flag = f" --analyze-cmd {shlex.quote(analyze_cmd)}" if analyze_cmd else ""
     return (
-        f"你是 [{session}]（任务 `{tid}`，目录 `{rdir}`）的唯一责任人（Owner），**绝不是看门狗，绝不准只看 Colab/本地面板糊弄过关**。"
-        "你必须默认假设：此刻这台机器正在静默浪费算力、存在隐藏配置/环境/代码缺陷、或跑着严重次优的慢路径——**有罪推定，直到你在真机上拿出铁证推翻为止**。\n"
-        f"1. **直接上真机查底细**：先运行 `colab-sync inspect -s {session} --remote-dir {rdir} --update-board`（必要时直接运行 `--packet{spec_flag}` 或通过 SSH 直查机器上的进程、环境、日志与源码），严禁拿面板摘要或单秒截图当真相。\n"
-        "2. **从第一性原理往死里拷问 4 件事（不准照着固定清单走过场）**：\n"
-        "   - **真机硬件与进程**：连续多秒看真实 GPU 利用率、显存带宽、功耗、显存占用和 CPU 负载——硬件到底有没有真正打满？如果没打满或有明显空档，时间究竟卡死在哪个函数、哪个环节、哪段 I/O 或 CPU 调度上？\n"
-        "   - **真机环境与生效配置**：检查跑实验那个真实 Python 环境里依赖和底层加速内核是否齐全、日志里有没有静默降级、进程实际生效的参数和环境变量有没有与实验设计偏离或残留旧的临时限流？\n"
-        "   - **真实产出与指标质量**：直接打开最新结果文件和原始输入→输出样本，对照实验目标追问结果是不是真的有效、有没有静默损坏、分布异常或科学意义上的无效空转？\n"
-        "   - **硬件与算力性价比**：当前卡型和调度方式对这个负载是不是严重吃亏？有没有立刻能落地的更快跑法？\n"
-        "3. **查到问题立刻处置，严禁憋着等用户来问**：\n"
-        "   - 凡是**确定性故障、静默降级、环境/配置错误，或任何不改变实验科学口径的性能优化**：不要等用户问，立刻查清根因、保全 checkpoint 后直接动手修/改/提速并重启验证，然后用最简短的几句话交代「发现的真问题 → 根因证据 → 已执行动作与实测变化」。\n"
-        "   - 凡是**会改变实验语义的优化取舍**或**需要用户拍板的科学早停**：第一时间拿出量化对比和明确建议推送给用户，绝不拖延。\n"
-        "4. **静默过关铁律**：只有当你真正在真机上把硬件、环境、配置、代码、日志和原始产出全翻了一遍，确认毫无隐藏隐患且已榨干一切值得做的优化空间时，才允许只回复一行：`正常（当前进度与关键指标）。` 绝不输出一堆无意义的面板指标废话。"
+        f"你是 [{session}]（任务 `{tid}`，目录 `{rdir}`）的唯一责任人（Owner），**绝不是看门狗，更绝不准只看服务器状态或面板糊弄过关**。**数据才是唯一交付物**，"
+        "默认有罪推定：此刻本地拉到的增量数据可能静默崩坏、训练/评测可能在无效空转、真机可能正在严重浪费算力或走次优慢路径，直到你用**本地真数据实测 + 真机硬核证据**推翻为止。\n"
+        f"1. **先把增量数据拉回本地实测（每 30 分钟必做）**：先执行 `colab-sync pull -s {session} --dest {dest}{analyze_flag} --update-board`，"
+        "用本地 Python/评测脚本直接实测这次**新增落盘的样本、分布、指标曲线与解析输出**——绝不拿远端摘要或旧缓存代替真实增量数据检验。\n"
+        f"2. **再直接上真机查底层状态**：执行 `colab-sync inspect -s {session} --remote-dir {rdir} --update-board`（必要时加 `--packet{spec_flag}` 或直接 SSH），"
+        "连续多秒核查真机 GPU/显存带宽/功耗/CPU 是否真正打满、真实 Python 环境加速核与生效配置是否偏离实验设计、当前卡型与调度是否严重吃亏。\n"
+        "3. **查到问题立刻处置（不要等用户问）**：确定性故障、数据/格式异常、静默降级或等价性能优化，保全 checkpoint 后立刻修/改/重跑（必要时止损）并简报「问题 → 根因证据 → 动作与实测对比」；"
+        "会改写实验语义的优化或科学早停，立刻带量化 ROI 找用户拍板。\n"
+        "4. **静默铁律**：只有当你既完成**本地增量数据实测**、又在**真机底层**验证零缺陷且无显著提速空间时，才只回复一行：`正常（增量产出与关键指标摘要）。` 绝不刷屏废话。"
     )
 
 
@@ -4635,6 +5592,8 @@ def cmd_patrol_prompt(args: argparse.Namespace) -> int:
         task_id=tid,
         spec_file=(getattr(args, "spec_file", "") or "").strip(),
         remote_dir=(getattr(args, "remote_dir", "") or "").strip(),
+        local_dest=(getattr(args, "dest", "") or "").strip(),
+        analyze_cmd=(getattr(args, "analyze_cmd", "") or "").strip(),
     )
     print(prompt)
     return 0
@@ -5731,13 +6690,39 @@ def build_parser() -> argparse.ArgumentParser:
     p_ins.add_argument("--json", action="store_true", help="Emit structured JSON report + evaluation")
     p_ins.set_defaults(func=cmd_inspect)
 
+    p_pull = sub.add_parser(
+        "pull",
+        help="Pull new incremental deliverables locally (0-CU HF/cloud store or VM proxy) and run real delta measurements",
+    )
+    p_pull.add_argument("-s", "--session", default="", help="Colab session name (auto-resolves sync.dst or VM fallback)")
+    p_pull.add_argument("--src", default="", help="Override source URI (hf://buckets/..., gs://..., s3://..., rclone:path) or VM path with --from-vm")
+    p_pull.add_argument("--dest", default="", help="Local target dir (default: ./local_results/<task_or_session>)")
+    p_pull.add_argument("--from-vm", action="store_true", help="Pull directly from live VM runtime proxy REST instead of cloud object store")
+    p_pull.add_argument("--flush", action="store_true", help="Trigger a remote `watch-sync --once` before pulling cloud store")
+    p_pull.add_argument("--include-weights", action="store_true", help="Include checkpoint weight blobs (*.safetensors/*.pt/*.bin); excluded by default")
+    p_pull.add_argument("--exclude", action="append", default=[], help="Extra exclude glob pattern")
+    p_pull.add_argument("--include", action="append", default=[], help="Optional include glob filter")
+    p_pull.add_argument("--samples", type=int, default=3, help="Newest incremental sample previews to display (default: 3)")
+    p_pull.add_argument("--max-scan-rows", type=int, default=5000, help="Max newly appended rows per file to inspect (default: 5000)")
+    p_pull.add_argument("--min-free-gb", type=float, default=5.0, help="Minimum free local disk GiB guard (default: 5, 0=disable)")
+    p_pull.add_argument("--analyze-cmd", default="", help="Optional local shell command run in --dest after pull with COLAB_PULL_* env vars")
+    p_pull.add_argument("--update-board", action="store_true", help="Write pull delta health summary into board.json active task")
+    p_pull.add_argument("--allow-team", action="store_true", help="Allow pulling teammate session on shared boards")
+    p_pull.add_argument("--retry-delay", type=float, default=5.0, help="Retry delay if optional --flush SSH hits 429 (default: 5)")
+    p_pull.add_argument("--timeout", type=float, default=300.0, help="Sync & analyzer timeout seconds (default: 300)")
+    p_pull.add_argument("--dry-run", action="store_true", help="Preview pull plan without modifying local files")
+    p_pull.add_argument("--json", action="store_true", help="Emit structured JSON report + evaluation")
+    p_pull.set_defaults(func=cmd_pull)
+
     p_pp = sub.add_parser(
         "patrol-prompt",
-        help="Print the high-pressure Owner Patrol Prompt (active fault-finding + autonomous iso-semantics optimization) for cron/scheduled patrols",
+        help="Print the high-pressure 30m incremental-pull + direct on-machine Owner Patrol Prompt",
     )
     p_pp.add_argument("-s", "--session", required=True, help="Target Colab session name")
     p_pp.add_argument("--task", default="", help="Optional board task id (auto-resolved from session if omitted)")
     p_pp.add_argument("--remote-dir", default="", help="Optional remote task dir (default: /content/<task>)")
+    p_pp.add_argument("--dest", default="", help="Optional local incremental pull dir (default: ./local_results/<task>)")
+    p_pp.add_argument("--analyze-cmd", default="", help="Optional local measurement command embedded into pull instruction")
     p_pp.add_argument("--spec-file", default="", help="Optional local experiment YAML/JSON spec path for --packet diff")
     p_pp.set_defaults(func=cmd_patrol_prompt)
 
@@ -5769,7 +6754,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_aud.add_argument("--json", action="store_true", help="Emit structured JSON report + evaluation")
     p_aud.set_defaults(func=cmd_audit_data)
 
-    for sp_cmd in (p_push, p_launch, p_ws, p_ahf, p_exec, p_pre, p_jk, p_js, p_jl, p_svm, p_ins, p_aud):
+    for sp_cmd in (p_push, p_launch, p_ws, p_ahf, p_exec, p_pre, p_jk, p_js, p_jl, p_svm, p_ins, p_pull, p_aud):
         sp_cmd.add_argument("--account", default="", help="Override owning Colab account (auto-resolved from session if omitted)")
     p_svm.add_argument("--from-account", default="", help="Override source VM's owning Colab account (auto-resolved if omitted)")
 

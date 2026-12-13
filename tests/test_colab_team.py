@@ -5303,7 +5303,7 @@ def test_colab_sync_config_diff_pace_cliff_packet_and_stratified_audit(tmp_path,
     rc_pp = cs.main(["patrol-prompt", "-s", "alice-b6-a100", "--task", "alice-b6", "--spec-file", str(spec_yaml)])
     assert rc_pp == 0
     pp_out = capsys.readouterr().out
-    assert "alice-b6-a100" in pp_out
+    assert "colab-sync pull" in pp_out and "alice-b6-a100" in pp_out
     assert "绝不是看门狗" in pp_out and "有罪推定" in pp_out and "不要等用户问" in pp_out
     assert "--packet" in pp_out and "exp.yaml" in pp_out
 
@@ -5525,6 +5525,219 @@ exit 0
     r_clm = _run_py(SCRIPTS_DIR / "colab_board.py", ["claim", "alice-low"], env_b5)
     assert r_clm.returncode == 0, r_clm.stderr
     assert "CLAIMED alice-ok-40 40960 A100" in r_clm.stdout
+
+
+def test_colab_sync_pull_incremental_delta_anomaly_and_vm_fallback(tmp_path: Path, monkeypatch, capsys) -> None:
+    """30m incremental pull: HF pull + line-watermark delta anomaly detection + analyzer hook + VM REST fallback."""
+    import colab_sync as cs
+    import urllib.parse
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    # 1. Regression guard: _check_session_owner accepts allow_team & account without TypeError
+    assert cs._check_session_owner("alice-eval-g4", allow_team=True, account="main") == "alice-eval-g4"
+
+    # 2. Cloud HF Bucket incremental pull with weights excluded by default + 3-cycle delta state
+    dest_dir = tmp_path / "local_results" / "alice-rl"
+    board_path = tmp_path / "board.json"
+    sync_cache_path = tmp_path / "sync_status.json"
+    board_path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "active": {
+                    "alice-rl": {
+                        "task_id": "alice-rl",
+                        "session": "alice-rl-g4",
+                        "owner": "alice",
+                        "status": "running",
+                    }
+                },
+                "waiters": [],
+                "offers": {},
+            }
+        ),
+        encoding="utf-8",
+    )
+    sync_cache_path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "entries": {
+                    "alice-rl": {
+                        "key": "alice-rl",
+                        "task": "alice-rl",
+                        "session": "alice-rl-g4",
+                        "alive": True,
+                        "account": "main",
+                        "sync": {
+                            "status": "ok",
+                            "src": "/content/alice-rl/runs",
+                            "dst": "hf://buckets/alice/bkt/alice-rl/runs",
+                            "last_ok_at": time.time() - 300.0,
+                        },
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("COLAB_BOARD_FILE", str(board_path))
+    monkeypatch.setenv("COLAB_OWNER", "alice")
+    monkeypatch.setattr(cs.shutil, "which", lambda name: "/usr/local/bin/hf" if name == "hf" else None)
+
+    recorded_cmds: list[list[str]] = []
+    cycle = {"n": 0}
+
+    def _fake_hf_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        recorded_cmds.append(list(cmd))
+        out_dir = Path(cmd[4])
+        out_dir.mkdir(parents=True, exist_ok=True)
+        out_jsonl = out_dir / "eval_step.jsonl"
+        if cycle["n"] == 1:
+            out_jsonl.write_text(
+                "\n".join(
+                    json.dumps({"prompt": f"q{i}", "response": f"good answer {i}", "reward": 0.8}) for i in range(3)
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            os.utime(out_jsonl, (1000.0, 1000.0))
+        elif cycle["n"] == 2:
+            rows = [json.dumps({"prompt": f"q{i}", "response": f"good answer {i}", "reward": 0.8}) for i in range(3)]
+            rows.extend(
+                json.dumps({"prompt": f"bad{j}", "response": "repeat " * 30, "reward": 0.0}) for j in range(10)
+            )
+            out_jsonl.write_text("\n".join(rows) + "\n", encoding="utf-8")
+            os.utime(out_jsonl, (2000.0, 2000.0))
+        return subprocess.CompletedProcess(cmd, 0, "Synced files", "")
+
+    # Cycle 1: initial healthy 3 rows; default excludes weight blobs
+    cycle["n"] = 1
+    with monkeypatch.context() as mp:
+        mp.setattr(cs.subprocess, "run", _fake_hf_run)
+        rc1 = cs.main(["pull", "-s", "alice-rl-g4", "--dest", str(dest_dir), "--update-board", "--json"])
+    assert rc1 == 0
+    assert "--exclude" in recorded_cmds[0] and "*.safetensors" in recorded_cmds[0] and "*.pt" in recorded_cmds[0]
+    p1 = json.loads(capsys.readouterr().out)
+    assert p1["evaluation"]["health"] == "ok"
+    assert len(p1["report"]["delta"]["new_files"]) == 1
+    assert p1["report"]["delta"]["delta_rows"] == 3
+    assert p1["report"]["delta"]["metric_summary"]["reward"]["mean"] == pytest.approx(0.8, abs=1e-3)
+    assert (dest_dir / ".pull_state.json").is_file()
+
+    # Cycle 2: 10 bad appended rows -> analyzes ONLY the 10 incremental rows (not the earlier 3) & aborts!
+    cycle["n"] = 2
+    with monkeypatch.context() as mp:
+        mp.setattr(cs.subprocess, "run", _fake_hf_run)
+        rc2 = cs.main(["pull", "-s", "alice-rl-g4", "--dest", str(dest_dir), "--json"])
+    assert rc2 == 1
+    p2 = json.loads(capsys.readouterr().out)
+    assert p2["evaluation"]["health"] == "abort"
+    assert p2["report"]["delta"]["delta_rows"] == 10
+    assert p2["report"]["delta"]["metric_summary"]["reward"]["mean"] == pytest.approx(0.0, abs=1e-6)
+    codes2 = {f["code"] for f in p2["evaluation"]["findings"]}
+    assert {"delta_zero_reward", "delta_degenerate_repeat"} <= codes2
+
+    # Cycle 3: unchanged -> warns no_new_incremental_data
+    cycle["n"] = 3
+    with monkeypatch.context() as mp:
+        mp.setattr(cs.subprocess, "run", _fake_hf_run)
+        rc3 = cs.main(["pull", "-s", "alice-rl-g4", "--dest", str(dest_dir), "--json"])
+    assert rc3 == 0
+    p3 = json.loads(capsys.readouterr().out)
+    assert p3["evaluation"]["health"] == "warn"
+    assert any(f["code"] == "no_new_incremental_data" for f in p3["evaluation"]["findings"])
+
+    # 3. `--analyze-cmd` hook runs locally inside --dest and aborts when script exits non-zero
+    checker = tmp_path / "check_local.py"
+    checker.write_text(
+        "import os, sys; assert os.environ['COLAB_PULL_DELTA_JSON'].endswith('.pull_delta.json'); print('FAIL_METRIC'); sys.exit(2)\n",
+        encoding="utf-8",
+    )
+    cycle["n"] = 3
+    orig_run = subprocess.run
+    with monkeypatch.context() as mp:
+        mp.setattr(cs.subprocess, "run", lambda cmd, **kw: _fake_hf_run(cmd, **kw) if isinstance(cmd, list) and "buckets" in cmd else orig_run(cmd, **kw))
+        rc_an = cs.main(["pull", "-s", "alice-rl-g4", "--dest", str(dest_dir), "--analyze-cmd", f"{sys.executable} {checker}", "--json"])
+    assert rc_an == 1
+    pan = json.loads(capsys.readouterr().out)
+    assert pan["report"]["analyze"]["ran"] is True and pan["report"]["analyze"]["returncode"] == 2
+    assert any(f["code"] == "analyze_cmd_failed" for f in pan["evaluation"]["findings"])
+
+    # 4. Direct VM proxy fallback (--from-vm) excludes *.safetensors, downloads JSONL, skips unchanged on re-run
+    remote_root = tmp_path / "vm_fs" / "content" / "alice-vm" / "runs"
+    remote_root.mkdir(parents=True)
+    (remote_root / "pred.jsonl").write_text(json.dumps({"prompt": "hi", "response": "ok", "score": 0.9}) + "\n", encoding="utf-8")
+    (remote_root / "model.safetensors").write_bytes(b"BIGWEIGHTS")
+
+    class _MockProxy(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *a):
+            pass
+
+        def do_GET(self):
+            parsed = urllib.parse.urlparse(self.path)
+            if parsed.path.startswith("/api/contents/"):
+                rel = urllib.parse.unquote(parsed.path[len("/api/contents/"):]).strip("/")
+                fp = tmp_path / "vm_fs" / rel
+                if not fp.exists():
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                if fp.is_dir():
+                    items = []
+                    for ch in sorted(fp.iterdir()):
+                        st = ch.stat()
+                        items.append(
+                            {
+                                "name": ch.name,
+                                "path": f"{rel}/{ch.name}",
+                                "type": "directory" if ch.is_dir() else "file",
+                                "size": None if ch.is_dir() else st.st_size,
+                                "last_modified": "2026-12-13T10:00:00Z",
+                            }
+                        )
+                    body = json.dumps({"type": "directory", "name": fp.name, "content": items}).encode("utf-8")
+                else:
+                    body = json.dumps({"type": "file", "name": fp.name, "size": fp.stat().st_size}).encode("utf-8")
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if parsed.path.startswith("/files/"):
+                rel = urllib.parse.unquote(parsed.path[len("/files/"):]).strip("/")
+                fp = tmp_path / "vm_fs" / rel
+                if not fp.is_file():
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                data = fp.read_bytes()
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(data)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _MockProxy)
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        proxy_url = f"http://127.0.0.1:{srv.server_port}"
+        vm_dest = tmp_path / "vm_pull_local"
+        with monkeypatch.context() as mp:
+            mp.setattr(cs, "_load_fresh_proxy_meta", lambda *a, **k: (proxy_url, "tok123", time.time() + 3600))
+            rc_v1 = cs.main(["pull", "-s", "alice-vm-g4", "--from-vm", "--src", "/content/alice-vm/runs", "--dest", str(vm_dest), "--json"])
+            pv1 = json.loads(capsys.readouterr().out)
+            rc_v2 = cs.main(["pull", "-s", "alice-vm-g4", "--from-vm", "--src", "/content/alice-vm/runs", "--dest", str(vm_dest), "--json"])
+            pv2 = json.loads(capsys.readouterr().out)
+        assert rc_v1 == 0 and rc_v2 == 0
+        assert (vm_dest / "pred.jsonl").is_file() and not (vm_dest / "model.safetensors").exists()
+        assert pv1["report"]["transfer"]["downloaded"] == 1 and pv1["report"]["transfer"]["excluded"] >= 1
+        assert pv2["report"]["transfer"]["downloaded"] == 0 and pv2["report"]["transfer"]["skipped"] == 1
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
 
 
 
