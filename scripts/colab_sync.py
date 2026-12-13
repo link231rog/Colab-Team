@@ -3908,7 +3908,12 @@ def evaluate_inspect_report(
             rec = "KEEP"
 
     top_msgs = [f["message"] for f in (aborts + warns)[:2]]
-    summary = "; ".join(top_msgs) if top_msgs else "metrics & outputs healthy"
+    if top_msgs:
+        summary = "; ".join(top_msgs)
+    elif rec == "HOT_TUNE_RESUME":
+        summary = f"VRAM only {vram_pct:.0f}% used (util={gpu_util:.0f}%) — profile bottleneck & hot-tune"
+    else:
+        summary = "metrics & outputs healthy"
     if len(summary) > 120:
         summary = summary[:119] + "…"
 
@@ -4398,6 +4403,44 @@ def cmd_inspect(args: argparse.Namespace) -> int:
         print(packet_text)
     else:
         print(format_inspect_report(report, evaluation, session=sess, task_id=task_id, verbose=bool(getattr(args, "verbose", False))))
+    return 0
+
+
+def build_patrol_prompt(
+    *,
+    session: str,
+    task_id: str = "",
+    spec_file: str = "",
+    remote_dir: str = "",
+) -> str:
+    """Return a concise, high-pressure Owner Patrol Prompt (zero state machine; drives active discovery & execution)."""
+    tid = task_id or session
+    rdir = remote_dir or f"/content/{tid}"
+    spec_flag = f" --spec-file {shlex.quote(spec_file)}" if spec_file else ""
+    return (
+        f"你是 [{session}]（任务 `{tid}`，目录 `{rdir}`）的性能与结果 Owner，**不是看门狗**。"
+        "严禁把“GPU 100% / 零报错 / 进度在涨”当成正常！每次巡检默认假设当前实验存在**静默 bug 或 2–5x 提速空间**，按以下 4 步执行：\n"
+        f"1. **查现状**：执行 `colab-sync inspect -s {session} --remote-dir {rdir} --update-board`；"
+        f"若刚开跑、刚切阶段/新子集、刚出首次 Eval、或单段外推 ETA > 6h / 掉速，追加 `colab-sync inspect -s {session} --packet{spec_flag}` 核对生效配置、真实样本与耗时大头。\n"
+        "2. **找瓶颈（必须反算）**：拆解当前单步/单 chunk 的真实耗时去向（rollout/生成 vs 反向训练 vs 评测 vs serving/KV 占用 vs I/O）及硬件匹配度（如 FP8 是否落在了无原生 FP8 的 A100 而非 G4、显存是否空置 >35%、单条 `model.generate()` 是否未批量化），并核对真实输出与指标是否异常。\n"
+        "3. **直接动刀或立刻上报（禁止憋着等用户问）**：\n"
+        "   - 发现配置/数据/指标坍塌：立刻保存证据、停内部进程修复（保持 VM 热态；>10m 修复先 `colab-board yield`）。\n"
+        "   - 发现**同语义优化**且预计可提速 >=1.5x（或省 >=1h 且收益 >3x 重启成本，如批量化生成、调 KV/前缀缓存、升 batch/降 grad_accum、空槽并行 `colab-grab --pools g4 --roll-from` 升卡）：**不要等用户问，直接保存 ckpt、改码/调参并热重启，验证提速后用 2–3 行回报「瓶颈 → 已执行改动 → 实测提速」**。\n"
+        "   - 发现**涉实验语义优化**（如截断上下文、改采样数 S/B）或基线明显落后：**立刻推送具体 ROI 方案（当前耗时/CU → 改动后耗时/CU）请用户拍板**，严禁沉默数小时。\n"
+        "4. **静默过关红线**：只有当你真的试图挑刺并核实**零配置/数据/指标异常、且已无 >=1.5x 可执行提速空间**时，才允许只输出 1 行：`正常（step/chunk=...，关键指标=...）。` 禁止输出 GPU/磁盘/同步状态废话墙。"
+    )
+
+
+def cmd_patrol_prompt(args: argparse.Namespace) -> int:
+    sess = args.session.strip()
+    tid = (getattr(args, "task", "") or "").strip() or _resolve_task_for_session(sess)
+    prompt = build_patrol_prompt(
+        session=sess,
+        task_id=tid,
+        spec_file=(getattr(args, "spec_file", "") or "").strip(),
+        remote_dir=(getattr(args, "remote_dir", "") or "").strip(),
+    )
+    print(prompt)
     return 0
 
 
@@ -5490,6 +5533,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_ins.add_argument("-v", "--verbose", action="store_true", help="Print full GPU/disk/sync/artifact telemetry even when healthy")
     p_ins.add_argument("--json", action="store_true", help="Emit structured JSON report + evaluation")
     p_ins.set_defaults(func=cmd_inspect)
+
+    p_pp = sub.add_parser(
+        "patrol-prompt",
+        help="Print the high-pressure Owner Patrol Prompt (active fault-finding + autonomous iso-semantics optimization) for cron/scheduled patrols",
+    )
+    p_pp.add_argument("-s", "--session", required=True, help="Target Colab session name")
+    p_pp.add_argument("--task", default="", help="Optional board task id (auto-resolved from session if omitted)")
+    p_pp.add_argument("--remote-dir", default="", help="Optional remote task dir (default: /content/<task>)")
+    p_pp.add_argument("--spec-file", default="", help="Optional local experiment YAML/JSON spec path for --packet diff")
+    p_pp.set_defaults(func=cmd_patrol_prompt)
 
     p_aud = sub.add_parser(
         "audit-data",

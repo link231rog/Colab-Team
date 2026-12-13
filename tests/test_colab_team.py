@@ -5299,6 +5299,25 @@ def test_colab_sync_config_diff_pace_cliff_packet_and_stratified_audit(tmp_path,
     assert saved["report"]["group_len"]["max_mean_ratio"] >= 6.0
     assert any(f["code"] == "data.group_length_cliff" for f in saved["evaluation"]["findings"])
 
+    # 3. `patrol-prompt` emits high-pressure Owner prompt + low-VRAM HOT_TUNE_RESUME summary is not "healthy"
+    rc_pp = cs.main(["patrol-prompt", "-s", "alice-b6-a100", "--task", "alice-b6", "--spec-file", str(spec_yaml)])
+    assert rc_pp == 0
+    pp_out = capsys.readouterr().out
+    assert "alice-b6-a100" in pp_out
+    assert "不是看门狗" in pp_out and "不要等用户问" in pp_out
+    assert "--packet" in pp_out and "exp.yaml" in pp_out
+
+    low_vram_rep = {
+        "gpus": [{"name": "NVIDIA A100-SXM4-80GB", "util_pct": 85.0, "vram_used_mib": 12400.0, "vram_total_mib": 81920.0}],
+        "disk": {"free_gb": 120.0},
+        "sync": {"found": True, "ok": True, "rpo_min": 5.0},
+        "log": {"found": True, "age_min": 1.0, "metrics": {"step": {"count": 11, "first": 1.0, "last": 11.0, "recent": [10.0, 11.0]}}, "errors": {}},
+        "artifacts": [],
+    }
+    ev_lv = cs.evaluate_inspect_report(low_vram_rep)
+    assert ev_lv["recommended_decision"] == "HOT_TUNE_RESUME"
+    assert "VRAM only 15% used" in ev_lv["summary"] and "healthy" not in ev_lv["summary"]
+
 
 
 

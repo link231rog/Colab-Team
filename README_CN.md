@@ -79,6 +79,7 @@ colab-sync launch -s alice-sft-g4 ./scripts/setup_run.sh --audit-file ./data_aud
   --sync-every 15 --sync-src /content/alice-sft/runs --sync-dst hf://buckets/org/bucket/alice-sft/runs
 colab-sync inspect -s alice-sft-g4 --local-spec ./patrol_spec.json --update-board --save-report ./patrol.json
 colab-sync inspect -s alice-sft-g4 --packet --spec-file ./configs/exp.yaml   # 边界首件红队审计 5 项原始证据包
+colab-sync patrol-prompt -s alice-sft-g4 --spec-file ./configs/exp.yaml      # 生成定时轮询高压 Owner 提示词（主动找瓶颈+提速执行）
 colab-sync exec -s alice-sft-g4 --timeout 45 -f probe.py   # SSH 429 时带进程组硬超时兜底
 colab-sync jit-load -s alice-sft-g4 --remote hf://buckets/org/cache/jit --pkg sglang  # 恢复同架构 JIT 缓存
 colab-board progress alice-sft --pct 65 --eta-min 25 --stage "step 325/500"

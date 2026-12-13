@@ -149,3 +149,22 @@ Inspect the `colab-sync inspect` output, live sample previews, and current stage
 | **Stale / failed off-machine sync (`RPO > 20m` or `NO_WATCH_SYNC`)** | `last_sync.json`, `watch_sync.log` | Fix expired `HF_TOKEN`/network and start/restart `colab-sync watch-sync --every-min 15` immediately (caps preemption loss at `<=15m`) | Never wait for a multi-hour stage end before first upload |
 | **Long non-GPU pause (`>10m` audit / coding / awaiting approval)** | `GPU <5%` idle timer or upcoming multi-file edit / user question | Stop only your own tracked GPU PIDs to free VRAM (scrub tokens if shared; keep `/content/<owner>-<task>` & `/content/venvs/*` intact) and run `colab-board yield <owner>-<task> --session <sess>`; pins you as next-up on that exact VM (`vm_return_queue` + `[P1]`) so `colab-grab` seamlessly resumes when ready | Never hold a scarce GPU idle `>10m`; never touch peer dirs/venvs on shared VMs |
 | **Empty SSH / `429` / dropped WS / `404` preemption** | `colab sessions`, `colab usage` | Empty SSH/`429`: **unknown state, do NOT stop**, re-probe in 5s. `404`: `colab-board sync`, re-grab, resume from remote ckpt | Verify step/shard cursor on resume |
+
+## 4. High-Pressure Patrol Prompt Template (Mandatory for Scheduled Patrols)
+
+**Never schedule passive "check if the job is alive" cron prompts** — passive prompts train the patrol agent to treat `errs=0` and `GPU 100%` as "healthy" even when a run is crawling 3–5x slower than necessary (e.g. FP8 on A100 instead of G4, serial `model.generate()` leaving 80% VRAM idle, or KV cache thrashing at 99%). Generate the session-bound prompt directly via CLI:
+
+```bash
+colab-sync patrol-prompt -s <owner>-<task> --spec-file ./configs/experiment.yaml
+```
+
+Standard high-pressure Owner Patrol Prompt (paste verbatim into `schedule` / cron / subagent):
+
+> 你是 `[<session>]`（任务 `<task>`，目录 `/content/<task>`）的性能与结果 Owner，**不是看门狗**。严禁把“GPU 100% / 零报错 / 进度在涨”当成正常！每次巡检默认假设当前实验存在**静默 bug 或 2–5x 提速空间**，按以下 4 步执行：
+> 1. **查现状**：执行 `colab-sync inspect -s <session> --remote-dir /content/<task> --update-board`；若刚开跑、刚切阶段/新子集、刚出首次 Eval、或单段外推 ETA > 6h / 掉速，追加 `colab-sync inspect -s <session> --packet --spec-file <yaml>` 核对生效配置、真实样本与耗时大头。
+> 2. **找瓶颈（必须反算）**：拆解当前单步/单 chunk 的真实耗时去向（rollout/生成 vs 反向训练 vs 评测 vs serving/KV 占用 vs I/O）及硬件匹配度（如 FP8 是否落在了无原生 FP8 的 A100 而非 G4、显存是否空置 >35%、单条 `model.generate()` 是否未批量化），并核对真实输出与指标是否异常。
+> 3. **直接动刀或立刻上报（禁止憋着等用户问）**：
+>    - 发现配置/数据/指标坍塌：立刻保存证据、停内部进程修复（保持 VM 热态；>10m 修复先 `colab-board yield`）。
+>    - 发现**同语义优化**且预计可提速 >=1.5x（或省 >=1h 且收益 >3x 重启成本，如批量化生成、调 KV/前缀缓存、升 batch/降 grad_accum、空槽并行 `colab-grab --pools g4 --roll-from` 升卡）：**不要等用户问，直接保存 ckpt、改码/调参并热重启，验证提速后用 2–3 行回报「瓶颈 → 已执行改动 → 实测提速」**。
+>    - 发现**涉实验语义优化**（如截断上下文、改采样数 S/B）或基线明显落后：**立刻推送具体 ROI 方案（当前耗时/CU → 改动后耗时/CU）请用户拍板**，严禁沉默数小时。
+> 4. **静默过关红线**：只有当你真的试图挑刺并核实**零配置/数据/指标异常、且已无 >=1.5x 可执行提速空间**时，才允许只输出 1 行：`正常（step/chunk=...，关键指标=...）。` 禁止输出 GPU/磁盘/同步状态废话墙。
