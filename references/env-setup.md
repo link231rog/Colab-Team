@@ -47,7 +47,7 @@ PYEOF
   /content/.venv-serve/bin/python /content/proj/serve_or_eval.py
   ```
 - **Parallel detached setup**: Run independent setup tracks concurrently (system train deps + isolated serving venv + authenticated HF weight download) inside one setup script launched via `colab-sync launch -s <owner>-<task> setup.sh`. Never run long setup attached to foreground `colab ssh ... | tee` (a WebSocket drop kills the process), and never combine `cat > setup.sh && nohup ... &` in one `&&` chain (`&` binds looser than `&&`, leaving a 0-byte script).
-- **JIT warmup & persistent arch-keyed JIT cache**: First-run Triton / FlashInfer / TVM-FFI `nvcc` compiles (especially FP8 Marlin on `A100` `sm_80` or Blackwell `G4` `sm_120`) can stall cold boots for 5-7m at 0% GPU util. Persist compiled caches keyed by `(sm_arch, cuda, py, pkg_ver)` to object storage once warm, and restore on future cold VMs (`jit-load` exits `0` cleanly on miss):
+- **JIT warmup & persistent arch-keyed JIT cache**: First-run Triton / FlashInfer / TVM-FFI `nvcc` compiles (especially Blackwell `G4` `sm_120`, or `A100 40G` `sm_80` for low-VRAM runs) can stall cold boots for 5-7m at 0% GPU util. Persist compiled caches keyed by `(sm_arch, cuda, py, pkg_ver)` to object storage once warm, and restore on future cold VMs (`jit-load` exits `0` cleanly on miss):
   ```bash
   # Restore before engine/train boot (safe no-op on first run or after CUDA/version bump)
   colab-sync jit-load -s <owner>-<task> --remote hf://buckets/<org>/<bucket>/jit_cache --pkg sglang
@@ -55,7 +55,7 @@ PYEOF
   colab-sync jit-save -s <owner>-<task> --remote hf://buckets/<org>/<bucket>/jit_cache --pkg sglang
   ```
 - **CUDA C++ extensions & fast-kernel check**: Probe prebuilt wheel fit via `uv pip install --system --dry-run --only-binary=:all: <pkg>` (`flash-attn`, `bitsandbytes`, `causal-conv1d`); avoid long `nvcc` builds on billed GPUs, and verify fast kernels in the smoke test (especially `causal_conv1d` / `flash_linear_attention` for hybrid linear-attention models so runs do not silently fall back to slow reference PyTorch).
-- **Multi-project warm co-residency & strict shared-VM isolation (zero-reinstall task alternation)**: High-tier VMs (`G4` / `A100-HM`) ship with ~236 GB SSD and ~177 GB RAM — enough to keep **multiple personal or team projects pre-loaded side by side** on the same warm VM so alternating tasks via `colab-board yield` never waste time reinstalling dependencies or re-downloading weights. Enforce **4 isolation boundaries** on every shared/borrowed VM:
+- **Multi-project warm co-residency & strict shared-VM isolation (zero-reinstall task alternation)**: `G4` VMs ship with ~236 GB SSD and ~177 GB RAM — enough to keep **multiple personal or team projects pre-loaded side by side** on the same warm VM so alternating tasks via `colab-board yield` never waste time reinstalling dependencies or re-downloading weights. Enforce **4 isolation boundaries** on every shared/borrowed VM:
   1. **Workspace & logs**: Keep ALL project code, logs, checkpoints, SQLite DBs, PID files, and temp files strictly inside `/content/<owner>-<task>` (`export TMPDIR=/content/<owner>-<task>/tmp`, log to `/content/<owner>-<task>/run.log`). Never write loose files to `/content/` root.
   2. **Per-project venvs (no global mutation)**: Create an isolated venv per project under `/content/venvs/<owner>-<project>` (Python `3.12` for `vllm`/`sglang`), leaving system Python untouched on borrowed VMs:
      ```bash

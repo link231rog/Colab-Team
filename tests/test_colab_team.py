@@ -2635,7 +2635,7 @@ exit 0
         0.0,
         [
             ("g4", "alice-stagger-g4", ["--gpu", "G4"], "G4"),
-            ("a100-hm", "alice-stagger-a100", ["--gpu", "A100", "--high-mem"], "A100"),
+            ("a100", "alice-stagger-a100-40g", ["--gpu", "A100"], "A100"),
         ],
         pool_stagger_sec=1.5,
         no_jitter=False,
@@ -5366,6 +5366,149 @@ def test_colab_sync_config_diff_pace_cliff_packet_and_stratified_audit(tmp_path,
     assert "missing=[causal_conv1d,fla]" in fb_fmt and "HWC_SAMPLE_MAX_TOKENS=8192" in fb_fmt
     fb_pkt = cs.format_inspect_packet(fb_rep, ev_fb, session="alice-b6-a100")
     assert "On-Machine GPU (5s med)" in fb_pkt and "Active Tuning Env" in fb_pkt and "causal_conv1d" in fb_pkt
+
+
+def test_a100_80g_banned_g4_first_and_low_vram_a100_40g_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify A100 80GB is removed/blocked across grab/shim/board while --low-vram prefers G4 first and falls back to A100 40G."""
+    # 1. POOL_SPECS excludes a100-hm & parse_pools rejects A100 80GB aliases
+    assert "a100-hm" not in cg.POOL_SPECS
+    for bad in ("a100-hm", "g4,a100-hm", "a100-80g"):
+        with pytest.raises(SystemExit) as exc_info:
+            cg.parse_pools(bad)
+        assert "banned" in str(exc_info.value).lower()
+
+    # 2. colab_shim blocks `--high-mem` on new/run, allows ssh/exec/stop on legacy sessions
+    real_colab = tmp_path / "real_colab"
+    real_colab.write_text("#!/usr/bin/env bash\necho REAL_COLAB:$*\nexit 0\n", encoding="utf-8")
+    real_colab.chmod(0o755)
+    shim_env = {
+        **os.environ,
+        "COLAB_REAL_BIN": str(real_colab),
+        "COLAB_ACCOUNTS_FILE": str(tmp_path / "no_accts.json"),
+    }
+    r_new_hm = _run_py(SCRIPTS_DIR / "colab_shim.py", ["new", "-s", "alice-x", "--gpu", "A100", "--high-mem"], shim_env)
+    assert r_new_hm.returncode == 2 and "banned" in r_new_hm.stderr.lower()
+    r_run_hm = _run_py(SCRIPTS_DIR / "colab_shim.py", ["run", "--gpu", "A100", "--high-mem=true", "train.py"], shim_env)
+    assert r_run_hm.returncode == 2 and "banned" in r_run_hm.stderr.lower()
+    r_ssh_ok = _run_py(SCRIPTS_DIR / "colab_shim.py", ["ssh", "-s", "alice-old-a100", "--", "echo", "--high-mem"], shim_env)
+    assert r_ssh_ok.returncode == 0 and "REAL_COLAB:ssh" in r_ssh_ok.stdout
+
+    # 3. Default `colab-grab` probes ONLY G4 (no a100-hm), and `--low-vram` prefers G4 first then falls back to A100 40G
+    board = tmp_path / "board_gpu_policy.json"
+    g_calls = tmp_path / "grab_calls.log"
+    sf = tmp_path / "sessions.json"
+    sf.write_text("{}", encoding="utf-8")
+    fake_bin = _make_fake_colab(
+        tmp_path,
+        f"""
+echo "$*" >> "{g_calls}"
+if [ "$1" = "sessions" ]; then exit 0; fi
+if [ "$1" = "--logtostderr" ] && [ "$2" = "usage" ]; then
+  echo "Active assignments: 0"
+  exit 0
+fi
+if [ "$1" = "new" ]; then
+  if echo "$*" | grep -q -- "--gpu G4"; then
+    if [ -f "{tmp_path / 'fail_g4.flag'}" ]; then
+      echo "503 G4 full" >&2
+      exit 1
+    fi
+    exit 0
+  fi
+  if echo "$*" | grep -q -- "--gpu A100" && ! echo "$*" | grep -q -- "--high-mem"; then
+    exit 0
+  fi
+  exit 1
+fi
+if [ "$1" = "ssh" ]; then
+  if echo "$*" | grep -q -- "-g4"; then
+    echo "NVIDIA RTX PRO 6000, 97887"
+  else
+    echo "NVIDIA A100-SXM4-40GB, 40960"
+  fi
+  exit 0
+fi
+exit 0
+""",
+    )
+    env = {
+        **os.environ,
+        "PATH": f"{fake_bin}:{os.environ['PATH']}",
+        "COLAB_BOARD_FILE": str(board),
+        "COLAB_SESSIONS_FILE": str(sf),
+        "COLAB_BOARD_SKIP_LIVE_CHECK": "1",
+        "COLAB_OWNER": "alice",
+    }
+
+    # 3a) Default (heavy) -> only probes G4
+    r_def = _run_py(
+        SCRIPTS_DIR / "colab_grab.py",
+        ["alice-heavy", "--max-rounds", "1", "--stagger-sec", "0", "--pool-stagger-sec", "0", "--vram-retry-sec", "0", "--no-jitter"],
+        env,
+    )
+    assert r_def.returncode == 0, r_def.stderr
+    assert "GRABBED alice-heavy-g4 G4 97887" in r_def.stdout
+    def_new_lines = [ln for ln in g_calls.read_text(encoding="utf-8").splitlines() if ln.startswith("new ")]
+    assert len(def_new_lines) == 1 and "--gpu G4" in def_new_lines[0]
+
+    # 3b) --low-vram when G4 fails -> falls back to A100 40G (40960 MiB) cleanly (min_vram=38000)
+    (tmp_path / "fail_g4.flag").write_text("1", encoding="utf-8")
+    g_calls.write_text("", encoding="utf-8")
+    r_low = _run_py(
+        SCRIPTS_DIR / "colab_grab.py",
+        ["alice-small", "--low-vram", "--max-rounds", "1", "--stagger-sec", "0", "--pool-stagger-sec", "0", "--vram-retry-sec", "0", "--no-jitter"],
+        env,
+    )
+    assert r_low.returncode == 0, r_low.stderr + r_low.stdout
+    assert "GRABBED alice-small-a100-40g A100 40960" in r_low.stdout
+    low_new_lines = [ln for ln in g_calls.read_text(encoding="utf-8").splitlines() if ln.startswith("new ")]
+    assert any("--gpu G4" in ln for ln in low_new_lines)
+    assert any("--gpu A100" in ln and "--high-mem" not in ln for ln in low_new_lines)
+
+    # 4. verify_vram_safe rejects banned A100 80GB even if min_vram=38000
+    stop_calls: list[list[str]] = []
+
+    def _fake_vram_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        if "ssh" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, "NVIDIA A100-SXM4-80GB, 81920\n", "")
+        stop_calls.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(cg, "_probe_vram_via_rest", lambda *a, **k: ("", 0))
+        mp.setattr(cg.subprocess, "run", _fake_vram_run)
+        ok80, v80 = cg.verify_vram_safe("alice-bad-a100", min_vram=38000, retry_delay=0.0)
+    assert ok80 is False and v80 == 81920 and any("stop" in c for c in stop_calls)
+
+    # 5. colab-board bans A100 80G offers/finishes/reserves while allowing A100 40G
+    assert cb.is_banned_a100_80g("A100", 81920) is True
+    assert cb.is_banned_a100_80g("A100", 40960) is False
+    assert cb.is_banned_a100_80g("G4", 97887) is False
+
+    env_b5 = {**env, "COLAB_BOARD_FILE": str(tmp_path / "board_ban_only.json")}
+    _run_py(SCRIPTS_DIR / "colab_board.py", ["wait", "alice-low", "--min-vram", "38000"], env_b5)
+    _run_py(SCRIPTS_DIR / "colab_board.py", ["register", "alice-legacy", "--session", "alice-legacy-a100", "--endpoint", "gpu-a100-hm-1", "--gpu", "A100", "--vram", "81920"], env_b5)
+    r_res_ban = _run_py(SCRIPTS_DIR / "colab_board.py", ["reserve", "alice-low", "--min-vram", "38000"], env_b5)
+    assert r_res_ban.returncode == 1 and "NO_TARGET" in r_res_ban.stderr
+    r_fin_ban = _run_py(SCRIPTS_DIR / "colab_board.py", ["finish", "alice-legacy", "--session", "alice-legacy-a100"], env_b5)
+    assert r_fin_ban.returncode == 3 and "SAFE_TO_STOP" in r_fin_ban.stdout
+
+    # Inject a banned A100 80G offer vs A100 40G offer -> claim picks 40G and skips 80G
+    old_board = os.environ.get("COLAB_BOARD_FILE")
+    monkeypatch.setenv("COLAB_BOARD_FILE", str(tmp_path / "board_ban_only.json"))
+    with cb.locked_board(write=True) as st_b:
+        st_b["offers"]["alice-ban-80"] = {
+            "offer_id": "ban80", "session": "alice-ban-80", "endpoint": "gpu-a100-hm-x",
+            "owner": "alice", "gpu": "A100", "vram_mib": 81920, "offered_at": time.time(), "expires_at": time.time() + 600,
+        }
+        st_b["offers"]["alice-ok-40"] = {
+            "offer_id": "ok40", "session": "alice-ok-40", "endpoint": "gpu-a100-s-y",
+            "owner": "alice", "gpu": "A100", "vram_mib": 40960, "offered_at": time.time(), "expires_at": time.time() + 600,
+        }
+    r_clm = _run_py(SCRIPTS_DIR / "colab_board.py", ["claim", "alice-low"], env_b5)
+    assert r_clm.returncode == 0, r_clm.stderr
+    assert "CLAIMED alice-ok-40 40960 A100" in r_clm.stdout
+
 
 
 

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Colab-Team high-tier GPU grabber & warm-handoff interceptor (stdlib only).
 
-Defaults to unified 80G+ pools (`G4` 96GB + `A100 --high-mem` 80GB, min_vram=75000 MiB):
+Defaults to G4 (96GB, min_vram=75000 MiB); A100 80GB (`a100-hm` / `--high-mem`) is banned:
+  - Prioritizes `G4` first; `--low-vram` (<=40GB jobs) probes `g4,a100` (`--prefer g4`, `min_vram=38000`) for A100 40GB fallback
   - Checks existing local session & instant `colab-board claim` first (0s reuse)
   - Pre-checks `eligibleGpus` once via `colab --logtostderr usage` to drop ineligible tiers
   - Probes pools in staggered fashion under a shared N-slot semaphore (`assign.lock.0..N-1`, 0660)
@@ -55,14 +56,16 @@ def _handle_stop_signal(signum: int, _frame: Any) -> None:
     _STOP_REQUESTED = True
 
 # pool_key -> (session_suffix, colab_new_flags, gpu_tag)
+# NOTE: `a100-hm` (A100 80GB) is intentionally banned/removed (same ~11 CU/hr as G4 without native FP8 or 96GB/48vCPU).
 POOL_SPECS: dict[str, tuple[str, list[str], str]] = {
     "g4": ("g4", ["--gpu", "G4"], "G4"),
-    "a100-hm": ("a100", ["--gpu", "A100", "--high-mem"], "A100"),
     "a100": ("a100-40g", ["--gpu", "A100"], "A100"),
     "l4": ("l4", ["--gpu", "L4"], "L4"),
     "t4": ("t4", ["--gpu", "T4"], "T4"),
     "h100": ("h100", ["--gpu", "H100"], "H100"),
 }
+
+BANNED_A100_HM_POOLS = frozenset({"a100-hm", "a100_hm", "a100-80g", "a100_80g", "a100-80gb", "a100_80gb"})
 
 
 def board_cli_path() -> Path:
@@ -536,7 +539,14 @@ def _probe_vram_via_rest(
     return "", 0
 
 
-def verify_vram_safe(sess: str, min_vram: int, retry_delay: float = 5.0, *, account: str = "") -> tuple[bool, int]:
+def verify_vram_safe(
+    sess: str,
+    min_vram: int,
+    retry_delay: float = 5.0,
+    *,
+    account: str = "",
+    ban_a100_80g: bool = True,
+) -> tuple[bool, int]:
     """Verify allocated GPU VRAM (fast REST `/api/colab/resources` first, SSH `nvidia-smi` fallback)."""
     info, vram = _probe_vram_via_rest(sess, account=account, retry_delay=min(retry_delay, 1.2))
     if vram <= 0:
@@ -572,6 +582,11 @@ def verify_vram_safe(sess: str, min_vram: int, retry_delay: float = 5.0, *, acco
     if vram <= 0:
         print(f">>> [{sess}] VRAM probe returned empty; keeping session to prevent false kill", file=sys.stderr)
         return True, 0
+    if ban_a100_80g and "A100" in str(info or "").upper() and vram >= 70000:
+        print(f">>> [{sess}] Allocated banned A100 80GB ({vram} MiB); stopping session", file=sys.stderr)
+        stop_cmd, stop_env = cb.colab_exec_spec("stop", "-s", sess, account=account)
+        subprocess.run(stop_cmd, env=stop_env, capture_output=True, text=True, timeout=20)
+        return False, vram
     if min_vram <= 0 or vram >= min_vram:
         return True, vram
     print(f">>> [{sess}] Confirmed VRAM ({vram} MiB) below min ({min_vram} MiB); releasing session", file=sys.stderr)
@@ -1051,6 +1066,11 @@ def parse_pools(raw: str) -> list[str]:
         k = tok.strip().lower()
         if not k:
             continue
+        if k in BANNED_A100_HM_POOLS:
+            raise SystemExit(
+                f"ERROR: pool '{k}' (A100 80GB) is banned; default pool is 'g4' (96GB), "
+                "or pass --low-vram ('g4,a100') for <=40GB jobs"
+            )
         if k not in POOL_SPECS:
             raise SystemExit(f"ERROR: unknown pool '{k}'; choose from {', '.join(POOL_SPECS)}")
         if k not in pools:
@@ -1592,9 +1612,23 @@ def main() -> int:
         description="Colab-Team orphan-free GPU grabber & warm-handoff interceptor"
     )
     ap.add_argument("task", help="<owner>-<task> (or short <task> auto-prefixed by current owner)")
-    ap.add_argument("--min-vram", type=int, default=75000, help="Min VRAM MiB (default: 75000 for unified 80G+ G4/A100-HM)")
-    ap.add_argument("--pools", default="g4,a100-hm", help="Comma-separated pools (default: g4,a100-hm)")
-    ap.add_argument("--prefer", default="g4", help="Preferred pool to keep on multi-win (default: g4)")
+    ap.add_argument(
+        "--min-vram",
+        type=int,
+        default=None,
+        help="Min VRAM MiB (default: 75000 for G4/H100, 38000 with --low-vram or a100, 20000 for l4, 14000 for t4)",
+    )
+    ap.add_argument(
+        "--pools",
+        default=None,
+        help="Comma-separated pools (default: g4; with --low-vram: g4,a100; A100 80GB a100-hm is banned)",
+    )
+    ap.add_argument(
+        "--low-vram",
+        action="store_true",
+        help="Low-VRAM job (<=40GB): expand default pools to g4,a100 (G4 prioritized, A100 40G fallback) with min_vram=38000",
+    )
+    ap.add_argument("--prefer", default="g4", help="Preferred pool to probe first & keep on multi-win (default: g4)")
     ap.add_argument("--keep", type=int, default=1, help="Number of GPUs to keep on multi-win (default: 1)")
     ap.add_argument("--max-min", type=float, default=20.0, help="Max watch duration in minutes (default: 20, 0=single round)")
     ap.add_argument("--max-rounds", type=int, default=0, help="Optional hard round cap (default: 0=bounded by --max-min)")
@@ -1677,11 +1711,22 @@ def main() -> int:
         raise SystemExit(f"ERROR: --wake-prompt-file does not exist: {args.wake_prompt_file}")
 
     task_id, owner = cb.resolve_task_and_owner(args.task)
-    pools = parse_pools(args.pools)
+    raw_pools = args.pools if args.pools is not None else ("g4,a100" if args.low_vram else "g4")
+    pools = parse_pools(raw_pools)
     prefer = args.prefer.strip().lower()
+    if args.min_vram is not None:
+        args.min_vram = int(args.min_vram)
+    elif args.low_vram or "a100" in pools:
+        args.min_vram = 38000
+    elif "t4" in pools:
+        args.min_vram = 14000
+    elif "l4" in pools:
+        args.min_vram = 20000
+    else:
+        args.min_vram = 75000
     keep_count = max(1, args.keep)
 
-    # Order pools with preferred pool first
+    # Order pools with preferred pool first (G4 prioritized before any fallback pool)
     pools.sort(key=lambda p: (0 if p == prefer else 1))
 
     all_reg_accts = cb.load_accounts()

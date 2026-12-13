@@ -298,8 +298,33 @@ def _run_aggregated(real_colab: str, argv: list[str], accounts: dict[str, dict[s
     return 0 if ok_any else 1
 
 
+def _has_banned_high_mem(sub: str, args: list[str]) -> bool:
+    """Block A100 80GB (--high-mem) on new/run allocations; keep ssh/exec/stop untouched."""
+    if sub not in ("new", "run"):
+        return False
+    for tok in args:
+        if tok == "--":
+            break
+        low = tok.strip().lower()
+        if low in ("--high-mem", "--high_mem"):
+            return True
+        if low.startswith(("--high-mem=", "--high_mem=")):
+            val = low.split("=", 1)[1].strip()
+            if val not in ("false", "0", "no", "off"):
+                return True
+    return False
+
+
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
+    sub = _extract_subcommand(args)
+    if _has_banned_high_mem(sub, args):
+        print(
+            "ERROR: A100 80GB (--high-mem) is banned by Colab-Team policy. "
+            "Use --gpu G4 (96GB, preferred) or --gpu A100 (40GB, low-VRAM only).",
+            file=sys.stderr,
+        )
+        return 2
     real_colab = find_real_colab()
     if not real_colab:
         print("ERROR: real `colab` binary not found in PATH or COLAB_REAL_BIN", file=sys.stderr)
@@ -322,7 +347,6 @@ def main(argv: list[str] | None = None) -> int:
             cmd, env = _build_account_cmd_and_env(real_colab, args, accounts[sess_acct])
             os.execvpe(cmd[0], cmd, env)
 
-    sub = _extract_subcommand(args)
     enabled_cnt = sum(1 for v in accounts.values() if v.get("enabled", True))
     if sub in ("usage", "sessions") and enabled_cnt > 1 and not any(a in ("-h", "--help") for a in args):
         return _run_aggregated(real_colab, args, accounts, sub)

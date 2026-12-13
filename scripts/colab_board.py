@@ -43,6 +43,17 @@ SHORT_TASK_RE = re.compile(r"^[a-z0-9]+$")
 ACCOUNT_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,23}$")
 RESERVED_ACCOUNT_NAMES = frozenset({"all", "auto"})
 SCARCE_GPUS = frozenset({"G4", "A100", "H100"})
+
+
+def is_banned_a100_80g(gpu: str = "", vram_mib: int = 0, endpoint: str = "") -> bool:
+    """Return True if a VM/offer represents a banned A100 80GB (`--high-mem`) allocation."""
+    g = re.sub(r"[^A-Z0-9]", "", str(gpu or "").upper())
+    ep = str(endpoint or "").lower()
+    if "gpu-a100-hm" in ep:
+        return True
+    if g == "A100" and int(vram_mib or 0) >= 70000:
+        return True
+    return False
 GENERIC_OWNERS = frozenset(
     {"root", "ubuntu", "admin", "administrator", "user", "ec2user", "centos", "debian", "guest", "nobody"}
 )
@@ -1744,6 +1755,8 @@ def handoff_extra_session(
     now = now_ts()
     acct_norm = str(account or "").strip().lower()
     endpoint = resolve_endpoint(session, account=acct_norm)
+    if is_banned_a100_80g(gpu, vram_mib, endpoint):
+        return "NO_WAITER", "", ""
     with locked_board(write=True) as st:
         same_owner_waiters: list[tuple[tuple, str]] = []
         team_waiters: list[tuple[tuple, str]] = []
@@ -1933,6 +1946,8 @@ def cmd_claim(args: argparse.Namespace) -> int:
                     continue
             if vram > 0 and min_vram > 0 and vram < min_vram:
                 continue
+            if is_banned_a100_80g(str(off.get("gpu") or ""), vram, str(off.get("endpoint") or "")):
+                continue
             # Cross-owner team handoff requires endpoint so caller can attach locally
             ep = str(off.get("endpoint") or "")
             if not is_same_owner and not ep:
@@ -2097,6 +2112,10 @@ def cmd_finish(args: argparse.Namespace) -> int:
         pins = active_vm_return_pins(st, vkey, exclude_task=task_id)
         has_return_pin = bool(pins)
         vm_expired = max_age_h > 0 and vm_age_h >= max_age_h
+        if is_banned_a100_80g(gpu, vram, endpoint):
+            print(f"SAFE_TO_STOP {sess} (A100 80GB banned from new handoffs)")
+            mark_sync_ended(task_id=task_id, session=sess, endpoint=endpoint, clean_stop=True, reason="stopped", now=now)
+            return 3
         # Borrowed VMs with an active return pin always allow returning to the lender even if --allow-team was omitted
         allow_team = team_handoff_enabled(args.allow_team, self_only=getattr(args, "self_only", False)) or has_return_pin
 
@@ -2571,8 +2590,10 @@ def cmd_reserve(args: argparse.Namespace) -> int:
                 vram = int(rec.get("vram_mib", 0))
                 if vram > 0 and min_vram > 0 and vram < min_vram:
                     continue
-                t_sess = str(rec.get("session") or "")
                 t_ep = str(rec.get("endpoint") or "")
+                if is_banned_a100_80g(str(rec.get("gpu") or ""), vram, t_ep):
+                    continue
+                t_sess = str(rec.get("session") or "")
                 if not is_same and not t_ep:
                     continue
                 vk = vm_pin_key(t_ep, t_sess)

@@ -9,15 +9,15 @@ Rates vary (`~$0.10/CU`); check `colab usage`. Pick tiers by total cost (`CU/hr 
 | **CPU** | - | 2-8 vCPU / 12.7-51 GB | ~0.1-0.2 | - | Data prep, light checks |
 | **`T4`** (`--gpu T4`) | 15 GB / 320 GB/s | 65 FP16 / 2-8 vCPU | ~1.2-1.8 | 229 / 46 | Smoke tests, tiny eval |
 | **`L4`** (`--gpu L4`) | 22.5 GB / **300 GB/s** | 121 BF16 / 12 vCPU / ~53 GB | ~2.3 | **129** *(lowest)* / 52 | 10m pre-scale pilot, <30m runs, debug |
-| **`A100`** (`--gpu A100`) | ~40 GB / 1,555 GB/s | 312 BF16 / 12 vCPU / ~83 GB | ~8.2 | **191** / 38 | Explicit <=40 GB runs |
-| **`A100` HM** (`--gpu A100 --high-mem`) | ~80 GB / 2,039 GB/s | 312 BF16 / 12 vCPU / ~167 GB | ~11.0 | **186** / 28 | Default 80G+ pool; Ampere |
-| **`G4`** (`--gpu G4`) | 96 GB / 1,597 GB/s | ~503 BF16 / 48 vCPU / ~177 GB | ~11.2 | 143 / **45** | Default 80G+ pool; FP8 |
+| **`G4`** (`--gpu G4`) | 96 GB / 1,597 GB/s | ~503 BF16 / 48 vCPU / ~177 GB | ~11.2 | 143 / **45** | **Default primary pool** (native FP8 + 96 GB) |
+| **`A100` 40G** (`--gpu A100`) | ~40 GB / 1,555 GB/s | 312 BF16 / 12 vCPU / ~83 GB | ~8.2 | **191** / 38 | **Low-VRAM only (`<=40 GB`)** via `--low-vram` (after `G4`) |
+| ~~`A100` HM (`--high-mem`)~~ | ~80 GB | Ampere | ~11.0 | - | **BANNED (`a100-hm` / `--high-mem` blocked)** |
 | **`H100`** (`--gpu H100`) | 80 GB / 3,350 GB/s | 989 BF16 / Hopper / ~230 GB | ~18-20+ | 186 / 55 | Explicit request only |
 
-- **Default 80G+ (`G4` + `A100 --high-mem`, `min_vram=75000`)**: Beats `L4` (129 GB/s/CU) on heavy jobs, often lowers total CU, and keeps handoffs >=80 GB.
-- **FP8 preference (`G4` >> `A100`)**: At roughly the same `~11 CU/hr`, `G4` (`sm_120`) executes FP8 natively with ~20-30s serving cold boots, whereas `A100` (`sm_80`) lacks native FP8 and falls back to weight-only Marlin kernels (triggering multi-minute cold `nvcc` JIT compiles and slower weight loads). Prefer `--prefer g4` (or `--pools g4` when `G4` capacity is open) for FP8 inference/training, and cache SM80 JIT kernels via `colab-sync jit-save`/`jit-load` when falling back to `A100`.
-- **Parallel 10m `L4` pilot (`<owner>-<task>-pilot`) or companion `--dev-l4`**: Whenever grabbing an 80G+ card, either run a `<=10m` (`~0.4 CU`) pilot on `L4`/`T4` (`colab-grab` only matches `-g4`/`-a100*`, so `-pilot` never collides), or pass `--dev-l4` to `colab-grab` when `>=2` concurrency slots are free (`Active = 0` under default `--max-active 2`) to auto-open an interactive `<owner>-<task>-dev` L4 (`--phase dev`) after Round 1 misses and auto-stop it once the primary GPU arrives or `colab-grab` exits (`--keep-dev-l4` to retain it). Persist dependency/install scripts locally — and flush any generated artifacts/checkpoints off-machine via `colab-sync watch-sync --once` (or pass `--keep-dev-l4` + `colab-sync sync-vm`) — before `-dev` stops (cross-arch wheels/FP8 still need verification on `G4` `sm_120`). Hold full-scale runs until pilot passes and speed bottlenecks are fixed; if a fix needs `>10m` after the 80G+ card arrives, hand it off via `colab-board yield` (if opening `L4` hits `412`, run the 10m pilot on the acquired GPU first).
-- **Overrides**: Use `--pools a100-hm` when packages lack Blackwell/CUDA 13 wheels, or `--pools g4,a100-hm,a100 --min-vram 38000` for <=40 GB. Capacity is usually best `00:00-09:00 UTC`.
+- **Default primary pool (`G4` 96 GB, `min_vram=75000`) & strict `A100 80G` ban**: Default `colab-grab` targets **`g4` only**. **`A100 80G` (`a100-hm` / `--high-mem`) is banned** in `colab-grab`, `colab` shim, and `colab-board` (same `~11 CU/hr` burn rate as `G4` without native FP8 or 96 GB/48 vCPU, causing `1/3x` FP8 throughput and slow Marlin `nvcc` JIT boots).
+- **Low-VRAM fallback (`G4` first → `A100 40G` only when `<=40 GB` fits)**: For workloads verified to fit within `40 GB` VRAM, pass **`--low-vram`** (expands pools to `g4,a100` with `--prefer g4` and `--min-vram 38000`) — probes/keeps `G4` first and only takes `A100 40G` (`~8.2 CU/hr`) if `G4` lacks capacity. Never use `--low-vram` for heavy/27B+ jobs that OOM in `40 GB`.
+- **Parallel 10m `L4` pilot (`<owner>-<task>-pilot`) or companion `--dev-l4`**: Whenever grabbing `G4` (or `--low-vram`), either run a `<=10m` (`~0.4 CU`) pilot on `L4`/`T4` (`colab-grab` only matches `-g4`/`-a100*`, so `-pilot` never collides), or pass `--dev-l4` to `colab-grab` when `>=2` concurrency slots are free (`Active = 0` under default `--max-active 2`) to auto-open an interactive `<owner>-<task>-dev` L4 (`--phase dev`) after Round 1 misses and auto-stop it once the primary GPU arrives or `colab-grab` exits (`--keep-dev-l4` to retain it). Persist dependency/install scripts locally — and flush any generated artifacts/checkpoints off-machine via `colab-sync watch-sync --once` (or pass `--keep-dev-l4` + `colab-sync sync-vm`) — before `-dev` stops (cross-arch wheels/FP8 still need verification on `G4` `sm_120`). Hold full-scale runs until pilot passes and speed bottlenecks are fixed; if a fix needs `>10m` after the primary card arrives, hand it off via `colab-board yield` (if opening `L4` hits `412`, run the 10m pilot on the acquired GPU first).
+- **Overrides**: Use `--low-vram` (or `--pools g4,a100 --prefer g4 --min-vram 38000`) for `<=40 GB` jobs, or `--pools a100` when testing specifically on Ampere 40 GB. Capacity is usually best `00:00-09:00 UTC`.
 
 ## 2. Multi-Pool Grabber (`colab-grab`)
 
@@ -29,11 +29,14 @@ Stdlib-only [`scripts/colab_grab.py`](../scripts/colab_grab.py):
 - **Fast anti-downgrade verification**: Checks VRAM via zero-SSH proxy REST `/api/colab/resources` (`<1.5s`, SSH `nvidia-smi` fallback) before stopping `A100 40G` downgrades; keeps session on empty probe. `SIGINT`/`SIGTERM` or timeout cancels the wait entry unless `--keep-wait` (preserving returning priority credits).
 
 ```bash
-# Multi-account parallel pool grab (default: probes all ready accounts concurrently, auto-hands off multi-win extras to waiters)
+# Multi-account parallel G4 grab (default: probes all ready accounts concurrently, auto-hands off multi-win extras)
 colab-grab alice-sft --max-min 120 --eta-min 90 &
 colab-grab alice-eval --max-min 60 --eta-min 45 --account backup1
 
-# Watch 80G+ pools in background while opening a companion interactive L4 (`--dev-l4`, requires 2 free slots on one account; auto-stops on grab/exit)
+# Low-VRAM job (<=40 GB): prioritize G4 first, allow A100 40G fallback (`g4,a100`, min_vram=38000)
+colab-grab alice-small --low-vram --max-min 120 --eta-min 60 &
+
+# Watch G4 in background while opening a companion interactive L4 (`--dev-l4`, requires 2 free slots on one account; auto-stops on grab/exit)
 colab-grab alice-sft --max-min 120 --eta-min 90 --dev-l4 --note "SFT run" &
 
 # Or run a standalone 10m L4 pilot (~0.4 CU)
@@ -50,7 +53,7 @@ colab-grab alice-sft --max-min 120 --eta-min 90 \
 colab-grab alice-sft --roll-from alice-sft-g4 --eta-min 180
 colab-grab alice-sft --wake-agent codex-queue --wake-session <thread_id> --wake-prompt "GPU ready"
 colab-grab alice-sft --wake-agent claude --wake-session <session_id> --wake-workdir ~/project --wake-prompt "GPU ready"
-colab-grab alice-sft --pools a100-hm --prefer a100-hm --wake-cmd 'notify-send "GPU {session} ({gpu}) ready"'
+colab-grab alice-sft --pools g4,a100 --prefer g4 --min-vram 38000 --wake-cmd 'notify-send "GPU {session} ({gpu}) ready"'
 ```
 
 *Exit codes*: `0` = acquired (`GRABBED`/`CLAIMED`); `1` = watch time exhausted; `2` = ineligible pools, `--max-active` cap, or `412` circuit breaker (`--max-412`); `130` = signal interrupted. Size batch/VRAM dynamically from `torch.cuda.get_device_properties(0).total_memory` across `G4` (Blackwell/CUDA 13) and `A100` (Ampere).

@@ -11,7 +11,7 @@
 多人或 Claude Code / Codex CLI / Cursor 共用同一台主机或 Colab PayG 账号时的五个痛点与对应解法：
 
 1. **队友的卡全显示为 `[?]`** → 共享 `board.json` 按 `endpoint` 映射出 `<成员>-<任务>`、进度与预计释放时间。
-2. **跑完停卡导致下一人重等半小时** → `colab-board finish --allow-team` 把 `G4`（96 GB）/ `A100-HM`（80 GB）热卡直接写入下位队友本地 `sessions.json`（`0600`），免重排。
+2. **跑完停卡导致下一人重等半小时** → `colab-board finish --allow-team` 把 `G4`（96 GB）热卡直接写入下位队友本地 `sessions.json`（`0600`），免重排。
 3. **`Ctrl+C` 留无名卡、齐刷触发 `412`** → `colab-grab` 等完服务端 ~30s 响应防空转；用 `assign.lock.0..N-1`（默认 3 槽）错峰抢卡；遇 `HTTP 412` 全队冷却 180s 并在期间每 5s 检查热卡交接。
 4. **LLM 轮询等卡烧光 Token** → Python 进程后台守卡，拿到卡才唤醒 Agent 或发 Webhook（`--on-wake-fail hold` 失败时留卡 10 分钟）。
 5. **排头失联导致热卡空烧** → 交接前 5 分钟仅对第一顺位开放，超时转全队认领；无人排队且卡龄 `<18h` 默认留卡 10 分钟，到期由 `reap` 确认后停卡。
@@ -20,7 +20,7 @@
 
 ```mermaid
 flowchart LR
-    U1["成员 / Agent A<br/>(colab-grab)"] -->|3 槽错峰<br/>assign.lock.0..N-1| API["Google Colab API<br/>(G4 96GB + A100-HM 80GB)"]
+    U1["成员 / Agent A<br/>(colab-grab)"] -->|3 槽错峰<br/>assign.lock.0..N-1| API["Google Colab API<br/>(G4 96GB; 低显存可选 A100 40G)"]
     U2["成员 / Agent B<br/>(colab-board finish)"] -->|状态同步<br/>board.json| BOARD["共享看板<br/>/srv/colab-team/board/board.json"]
     BOARD -->|热卡写入本地 sessions.json| U1
     BOARD -->|10m 留卡 +<br/>reap 复核| STOP["colab stop<br/>(无人认领时)"]
@@ -32,7 +32,7 @@ flowchart LR
 ## 组件
 
 - **`colab-team-dashboard`（别名 `colab-top`）**：Textual 只读终端看板（不执行开卡/停卡，不 SSH 探测队友机器）。支持多账号聚合余额、烧币速率、续航、分账号槽位与 412 状态、识别 `[?]` 归属、任务进度、排队名单及本人会话 `nvidia-smi` 指标与日志尾部。
-- **`colab-grab`**：零依赖后台抢卡器。启动过滤 `eligibleGpus`，默认并发蹲守 **80G+ 池**（`G4` + `A100 --high-mem`），多账号场景下默认并发齐抢（`--account-policy parallel|balanced|order`，多账号同时中卡自动把多余热卡转交排队者或立即停卡，遇 `412` 独立冷却不阻塞另一健康账号），支持伴生 `--dev-l4` 调试卡、`--wake-agent codex|codex-queue|claude`、飞书/钉钉/Slack Webhook（日志脱敏路径令牌）及 `--wake-cmd`。
+- **`colab-grab`**：零依赖后台抢卡器。启动过滤 `eligibleGpus`，默认优先抢 **`G4`（96 GB）**并彻底禁止 `A100 80G`（`a100-hm` / `--high-mem`），显存 `<=40 GB` 时可加 `--low-vram`（仍最优先 `G4`，无卡时回落 `A100 40G`）；多账号场景下默认并发齐抢（`--account-policy parallel|balanced|order`，多账号同时中卡自动把多余热卡转交排队者或立即停卡，遇 `412` 独立冷却不阻塞另一健康账号），支持伴生 `--dev-l4` 调试卡、`--wake-agent codex|codex-queue|claude`、飞书/钉钉/Slack Webhook（日志脱敏路径令牌）及 `--wake-cmd`。
 - **`colab-board`**：零依赖共享看板与热卡交接 CLI（`flock` 锁保护）。管理排队（`wait`）、认领（`claim`）、进度（`progress`）、中途让卡（`yield`）、交接/留卡（`finish`/`reap`）、同步清理（`sync`），并提供免 `gcloud` 多账号注册（`account add/list/set/test/remove/install-shim`）与透明 `colab` 路由垫片（`colab_shim.py`）。
 - **`colab-sync`**：零依赖安全传码、0-GPU 发车前数据体检、两步启动、离机增量同步、真机直采巡检、高压 Owner 提示词生成、超时兜底、跨卡直传与 JIT 缓存 CLI，支持按会话自动路由所属账号（含跨账号 `sync-vm`）。`audit-data` 0-GPU 校验数据集与分层长度并输出真实解码样本（可配合 `launch --audit-file` 做发车门禁）；`push` 剔除 macOS xattr 告警并硬拦 `>20 MiB` 大数据；`launch` 核验字节数后 `setsid` 验活、自动 `stdin` 注入 HF Token（`0600`）并挂接 `watch-sync`；`inspect` 单次 SSH 直接在真机采集连续 5 秒 GPU 算力/显存带宽/功耗占 TDP 中位数、活动进程 Python 环境内核与性能环境变量、日志慢路径降级告警、配置对账、速率、指标与原始产出样本（支持 `--packet --spec-file <yaml>` 输出完整证据包）；`patrol-prompt` 输出无固定清单的高压真机巡检 Owner 提示词；`exec` 套进程组硬超时；`jit-key`/`jit-save`/`jit-load` 存取同架构编核缓存。
 - **Agent Skill（`SKILL.md` + `references/`）**：规范总成本选卡、0-GPU `audit-data` 预检 + 并行 `L4` 探路、保活预装 `torch`/CUDA、`colab-sync` 后台运行与离机回传、**禁止仅看面板的真机高压 Owner 巡检与主动提速闭环**、10h 提醒 / 11h 按 ETA 决定换卡或原卡跑完，以及短子代理巡检隔离。
