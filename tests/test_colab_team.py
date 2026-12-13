@@ -5368,8 +5368,8 @@ def test_colab_sync_config_diff_pace_cliff_packet_and_stratified_audit(tmp_path,
     assert "On-Machine GPU (5s med)" in fb_pkt and "Active Tuning Env" in fb_pkt and "causal_conv1d" in fb_pkt
 
 
-def test_a100_80g_banned_g4_first_and_low_vram_a100_40g_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify A100 80GB is removed/blocked across grab/shim/board while --low-vram prefers G4 first and falls back to A100 40G."""
+def test_a100_80g_banned_g4_first_and_small_a100_40g(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify A100 80GB is banned, default probes ONLY G4 (no fallback), and A100 40G is standalone small-job only."""
     # 1. POOL_SPECS excludes a100-hm & parse_pools rejects A100 80GB aliases
     assert "a100-hm" not in cg.POOL_SPECS
     for bad in ("a100-hm", "g4,a100-hm", "a100-80g"):
@@ -5393,7 +5393,7 @@ def test_a100_80g_banned_g4_first_and_low_vram_a100_40g_fallback(tmp_path: Path,
     r_ssh_ok = _run_py(SCRIPTS_DIR / "colab_shim.py", ["ssh", "-s", "alice-old-a100", "--", "echo", "--high-mem"], shim_env)
     assert r_ssh_ok.returncode == 0 and "REAL_COLAB:ssh" in r_ssh_ok.stdout
 
-    # 3. Default `colab-grab` probes ONLY G4 (no a100-hm), and `--low-vram` prefers G4 first then falls back to A100 40G
+    # 3. Default `colab-grab` probes ONLY G4 (no a100 fallback); mixing `g4,a100` is rejected; `--pools a100` works standalone for small jobs
     board = tmp_path / "board_gpu_policy.json"
     g_calls = tmp_path / "grab_calls.log"
     sf = tmp_path / "sessions.json"
@@ -5440,7 +5440,7 @@ exit 0
         "COLAB_OWNER": "alice",
     }
 
-    # 3a) Default (heavy) -> only probes G4
+    # 3a) Default (heavy/normal) -> strictly probes G4 only (no fallback to A100 40G even when G4 fails)
     r_def = _run_py(
         SCRIPTS_DIR / "colab_grab.py",
         ["alice-heavy", "--max-rounds", "1", "--stagger-sec", "0", "--pool-stagger-sec", "0", "--vram-retry-sec", "0", "--no-jitter"],
@@ -5451,19 +5451,36 @@ exit 0
     def_new_lines = [ln for ln in g_calls.read_text(encoding="utf-8").splitlines() if ln.startswith("new ")]
     assert len(def_new_lines) == 1 and "--gpu G4" in def_new_lines[0]
 
-    # 3b) --low-vram when G4 fails -> falls back to A100 40G (40960 MiB) cleanly (min_vram=38000)
     (tmp_path / "fail_g4.flag").write_text("1", encoding="utf-8")
     g_calls.write_text("", encoding="utf-8")
-    r_low = _run_py(
+    r_no_fb = _run_py(
         SCRIPTS_DIR / "colab_grab.py",
-        ["alice-small", "--low-vram", "--max-rounds", "1", "--stagger-sec", "0", "--pool-stagger-sec", "0", "--vram-retry-sec", "0", "--no-jitter"],
+        ["alice-heavy2", "--max-rounds", "1", "--stagger-sec", "0", "--pool-stagger-sec", "0", "--vram-retry-sec", "0", "--no-jitter"],
         env,
     )
-    assert r_low.returncode == 0, r_low.stderr + r_low.stdout
-    assert "GRABBED alice-small-a100-40g A100 40960" in r_low.stdout
-    low_new_lines = [ln for ln in g_calls.read_text(encoding="utf-8").splitlines() if ln.startswith("new ")]
-    assert any("--gpu G4" in ln for ln in low_new_lines)
-    assert any("--gpu A100" in ln and "--high-mem" not in ln for ln in low_new_lines)
+    assert r_no_fb.returncode == 1
+    no_fb_new = [ln for ln in g_calls.read_text(encoding="utf-8").splitlines() if ln.startswith("new ")]
+    assert len(no_fb_new) == 1 and "--gpu G4" in no_fb_new[0]
+
+    # 3b) Mixing `g4,a100` fallback is explicitly rejected
+    r_mix = _run_py(
+        SCRIPTS_DIR / "colab_grab.py",
+        ["alice-mix", "--pools", "g4,a100", "--max-rounds", "1"],
+        env,
+    )
+    assert r_mix.returncode != 0 and "fallback is disabled" in r_mix.stderr.lower()
+
+    # 3c) Explicit `--pools a100` works standalone for small experiments (auto min_vram=38000, no --high-mem)
+    g_calls.write_text("", encoding="utf-8")
+    r_small = _run_py(
+        SCRIPTS_DIR / "colab_grab.py",
+        ["alice-small", "--pools", "a100", "--max-rounds", "1", "--stagger-sec", "0", "--pool-stagger-sec", "0", "--vram-retry-sec", "0", "--no-jitter"],
+        env,
+    )
+    assert r_small.returncode == 0, r_small.stderr + r_small.stdout
+    assert "GRABBED alice-small-a100-40g A100 40960" in r_small.stdout
+    small_new = [ln for ln in g_calls.read_text(encoding="utf-8").splitlines() if ln.startswith("new ")]
+    assert len(small_new) == 1 and "--gpu A100" in small_new[0] and "--high-mem" not in small_new[0]
 
     # 4. verify_vram_safe rejects banned A100 80GB even if min_vram=38000
     stop_calls: list[list[str]] = []

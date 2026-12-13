@@ -321,7 +321,7 @@ def main(argv: list[str] | None = None) -> int:
     if _has_banned_high_mem(sub, args):
         print(
             "ERROR: A100 80GB (--high-mem) is banned by Colab-Team policy. "
-            "Use --gpu G4 (96GB, preferred) or --gpu A100 (40GB, low-VRAM only).",
+            "Use --gpu G4 (96GB, preferred default) or --gpu A100 (40GB, standalone small experiments only).",
             file=sys.stderr,
         )
         return 2
