@@ -90,6 +90,11 @@ colab-board finish alice-sft --session alice-sft-g4 --allow-team
 # rc=4 GRACE_HOLD   -> Hold 10m; run `colab-board reap ... --offer-id <oid>` after TTL
 # rc=3 SAFE_TO_STOP -> Run `colab stop -s alice-sft-g4`
 colab-board sync
+
+# Opt-in last-resort GCP/GCE compatibility (never auto-used by default)
+colab-board gcp status
+colab-board gcp bind alice-sft-gce --instance my-g4 --zone us-central1-b --gpu G4
+# Or launch on-demand/spot GCE explicitly: colab-grab alice-sft --provider gcp --confirm-gcp
 ```
 
 ### Multi-Account Unified Pool (2+ Colab Accounts, Zero `gcloud`)

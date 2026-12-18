@@ -55,3 +55,15 @@ colab-board account set <name> --priority 2 --max-active 2 [--enable|--disable]
 
 `colab-top [--owner <name>] [--me] [--account <name>] [--probe-via rest|exec|ssh] [--idle-alert-min 10]`
 Default zero-SSH REST probe; marks `<5%` util `>=10m` as `IDLE`; shows per-account CU/slots/412 & owner-grouped `[acct]` badges (`g` probe, `a` auto, `o`/`m` filter, `b` pin, `q` quit).
+
+## 4. GCP / GCE Compat Layer (Last-Resort Opt-In Only)
+
+**Invariant**: Default commands use **Colab CU ONLY** (no auto-overflow to GCP). Only use GCP USD billing when CU pools cannot acquire GPUs and you explicitly pass `--provider gcp --confirm-gcp` or target `gce://...` / bound alias (`A100 80G` still banned; `SAFE_TO_STOP_GCP` warns to `stop`/`delete` GCE VM).
+
+```bash
+colab-board gcp status                                         # Confirm opt-in-only guardrails
+colab-board gcp bind alice-exp-gce --instance my-vm --zone us-central1-b --gpu G4
+colab-board gcp list [--live] | unbind alice-exp-gce
+colab-grab alice-exp --provider gcp --confirm-gcp --gcp-zone us-central1-b  # Spot G4 opt-in
+colab-sync push|launch|pull|inspect -s alice-exp-gce ...       # Routes over gcloud compute ssh
+```

@@ -90,6 +90,11 @@ colab-board finish alice-sft --session alice-sft-g4 --allow-team
 # rc=4 GRACE_HOLD   -> 稀缺卡保留 10m，到期跑 colab-board reap ... --offer-id <oid>
 # rc=3 SAFE_TO_STOP -> 执行 colab stop -s alice-sft-g4
 colab-board sync
+
+# 仅兜底开启的 GCP/GCE 直付兼容层（默认绝不自动消耗 GCP 额度）
+colab-board gcp status
+colab-board gcp bind alice-sft-gce --instance my-g4 --zone us-central1-b --gpu G4
+# 仅在确实抢不到卡时显式启用：colab-grab alice-sft --provider gcp --confirm-gcp
 ```
 
 ### 多账号统一池调度（2 个及以上 Colab 账号，免装 `gcloud`）

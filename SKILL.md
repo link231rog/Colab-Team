@@ -22,6 +22,7 @@ Coordinate shared Google Colab PayG GPUs. Run `colab help <cmd>` for upstream fl
   - **`A100 80G` (`a100-hm` / `--high-mem`)**: **BANNED** in `colab-grab`, `colab` shim, `colab-board`.
   - **`A100 40G` (`~8.2 CU/hr`)**: **Standalone small experiments only (`<=40 GB`)** via `--pools a100` (auto `min_vram=38000`). Mixing `g4,a100` disabled.
   - **`L4`/`T4`**: <30m pilots / `--dev-l4`. **`H100`**: explicit request only. Verify via `nvidia-smi` ([`references/gpu-grabbing.md`](references/gpu-grabbing.md)).
+  - **GCP/GCE Compat (Last-Resort Opt-In Only)**: Never spend GCP USD automatically (zero auto-fallback from CU). Use `colab-board gcp bind|list|status|unbind`, `gce://[proj/]<zone>/<inst>`, or explicit `colab-grab <task> --provider gcp --confirm-gcp` only when Colab CU cannot acquire cards (`A100 80G` remains banned).
 - **Zero-Idle Yield & Finish**: Never `colab stop` on code/OOM faults; never leave GPU `<5%` >10m. Before any `>10m` pause: flush `watch-sync --once`, kill own PIDs, scrub tokens if shared (keep `/content/<owner>-<task>`, `/content/venvs/*`, `/content/hf_cache`), run `colab-board yield <task> --session <sess>` (pins return queue + `[P1]`). Only `colab stop` after `colab-board finish`/`reap` returns `rc=3` (`SAFE_TO_STOP`).
 - **ETA-Aware Rotation (`10h` -> `11h` -> `12h` cliff)**: No per-task CU caps.
   - `10h–11h` (`AGE10h`): Remind only; check `ETA`.

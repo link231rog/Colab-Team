@@ -5739,6 +5739,154 @@ def test_colab_sync_pull_incremental_delta_anomaly_and_vm_fallback(tmp_path: Pat
         srv.server_close()
 
 
+def test_gcp_opt_in_compatibility_layer(tmp_path: Path, monkeypatch, capsys) -> None:
+    """Verify opt-in-only GCP compatibility layer across board, grab, sync (exec/pull), and TUI."""
+    import base64
+    import io
+    import tarfile
+
+    import colab_board as cb
+    import colab_grab as cg
+    import colab_sync as cs
+    import colab_tui as ct
+
+    board_path = tmp_path / "board.json"
+    gcp_file = tmp_path / "gcp.json"
+    sessions_file = tmp_path / "sessions.json"
+    accounts_file = tmp_path / "accounts.json"
+    monkeypatch.setenv("COLAB_BOARD_FILE", str(board_path))
+    monkeypatch.setenv("COLAB_GCP_FILE", str(gcp_file))
+    monkeypatch.setenv("COLAB_SESSIONS_FILE", str(sessions_file))
+    monkeypatch.setenv("COLAB_ACCOUNTS_FILE", str(accounts_file))
+    monkeypatch.setenv("COLAB_OWNER", "alice")
+    monkeypatch.delenv("COLAB_TEAM_ALLOW_GCP", raising=False)
+
+    # 1. Board GCP bind/status/list + A100 80G ban + parse_gce_uri
+    assert cb.parse_gce_uri("gce://my-proj/us-central1-b/alice@my-vm")["endpoint"] == "gce://my-proj/us-central1-b/my-vm"
+    with pytest.raises(SystemExit):
+        monkeypatch.setattr(sys, "argv", ["colab-board", "gcp", "bind", "bad-80g", "--zone", "us-central1-b", "--machine-type", "a2-ultragpu-1g"])
+        cb.main()
+
+    monkeypatch.setattr(
+        sys, "argv",
+        ["colab-board", "gcp", "bind", "alice-exp-gce", "--instance", "gce-g4-1", "--zone", "us-central1-b", "--project", "p1", "--gpu", "G4"],
+    )
+    assert cb.main() == 0
+    assert "GCP_BOUND alice-exp-gce -> gce://p1/us-central1-b/gce-g4-1" in capsys.readouterr().out
+
+    monkeypatch.setattr(sys, "argv", ["colab-board", "gcp", "status"])
+    assert cb.main() == 0
+    assert "auto_overflow=disabled" in capsys.readouterr().out
+
+    # Register active GCP task: no 12h roll cliff, not pruned by Colab-only sync, SAFE_TO_STOP_GCP on finish
+    monkeypatch.setattr(
+        sys, "argv",
+        ["colab-board", "register", "alice-exp", "--session", "alice-exp-gce", "--gpu", "G4", "--vram", "96000"],
+    )
+    assert cb.main() == 0
+    capsys.readouterr()
+
+    assert cb.assess_vm_rotation(25.0, endpoint="gce://p1/us-central1-b/gce-g4-1")["state"] == "gcp_no_cliff"
+    monkeypatch.setattr(sys, "argv", ["colab-board", "show", "--no-live"])
+    assert cb.main() == 0
+    show_out = capsys.readouterr().out
+    assert "GCP COMPAT (OPT-IN ONLY; LAST RESORT)" in show_out and "no-12h" in show_out
+
+    with cb.locked_board(write=True) as st:
+        st["active"]["alice-exp"]["updated_at"] = time.time() - 600.0
+        removed = cb.reconcile_live_active(st, set(), set(), time.time(), current_owner="alice")
+        assert removed == [] and "alice-exp" in st["active"]
+
+    monkeypatch.setattr(sys, "argv", ["colab-board", "finish", "alice-exp", "--grace-min", "0"])
+    rc_fin = cb.main()
+    fin_out = capsys.readouterr().out
+    assert rc_fin == 3 and "SAFE_TO_STOP_GCP alice-exp-gce" in fin_out
+
+    # 2. Grabber requires explicit --confirm-gcp (never spends GCP dollars accidentally)
+    monkeypatch.setattr(sys, "argv", ["colab-grab", "alice-exp", "--provider", "gcp"])
+    with pytest.raises(SystemExit):
+        cg.main()
+
+    created_cmds: list[list[str]] = []
+
+    def _fake_gcp_subproc(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        created_cmds.append(list(cmd))
+        if cmd[:4] == ["gcloud", "compute", "instances", "create"]:
+            return subprocess.CompletedProcess(cmd, 0, "Created", "")
+        if cmd[:3] == ["gcloud", "compute", "ssh"]:
+            return subprocess.CompletedProcess(cmd, 0, "NVIDIA RTX PRO 6000, 97887\n", "")
+        if cmd[:2] == [sys.executable, str(cb.__file__)] or "colab_board.py" in " ".join(cmd):
+            return subprocess.CompletedProcess(cmd, 0, "REGISTERED", "")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(cg.shutil, "which", lambda name: "/opt/homebrew/bin/gcloud" if name == "gcloud" else None)
+    monkeypatch.setattr(
+        sys, "argv",
+        ["colab-grab", "alice-exp", "--provider", "gcp", "--confirm-gcp", "--gcp-project", "p1", "--gcp-zone", "us-central1-b"],
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr(cg.subprocess, "run", _fake_gcp_subproc)
+        rc_grab = cg.main()
+    assert rc_grab == 0
+    assert "GRABBED_GCP alice-exp-g4 endpoint=gce://p1/us-central1-b/alice-exp-g4" in capsys.readouterr().out
+    assert any("--provisioning-model=SPOT" in c for c in created_cmds)
+
+    # 3. colab-sync incremental pull over gcloud compute ssh
+    tar_buf = io.BytesIO()
+    with tarfile.open(fileobj=tar_buf, mode="w:gz") as tf:
+        payload = (json.dumps({"prompt": "hi", "response": "ok", "reward": 0.7}) + "\n").encode("utf-8")
+        ti = tarfile.TarInfo("metrics.jsonl")
+        ti.size = len(payload)
+        ti.mtime = 1700000000
+        tf.addfile(ti, io.BytesIO(payload))
+    fake_pull_stdout = (
+        "COLAB_GCE_PULL_JSON:" + json.dumps({"planned": ["metrics.jsonl"], "skipped": 0, "excluded": 1}) + "\n"
+        "COLAB_GCE_TAR_BASE64:" + base64.b64encode(tar_buf.getvalue()).decode("ascii") + "\n"
+    ).encode("utf-8")
+
+    pull_cmds: list[list[str]] = []
+
+    def _fake_cs_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        pull_cmds.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, fake_pull_stdout, b"")
+
+    gce_dest = tmp_path / "gce_pull_local"
+    with monkeypatch.context() as mp:
+        mp.setattr(cs.subprocess, "run", _fake_cs_run)
+        rc_gp = cs.main(["pull", "-s", "alice-exp-gce", "--from-vm", "--src", "/content/alice-exp/runs", "--dest", str(gce_dest), "--json"])
+    assert rc_gp == 0
+    assert pull_cmds[0][:5] == ["gcloud", "compute", "ssh", "gce-g4-1", "--zone"]
+    pg = json.loads(capsys.readouterr().out)
+    assert pg["report"]["transfer"]["backend"] == "gce_ssh"
+    assert pg["report"]["delta"]["metric_summary"]["reward"]["mean"] == pytest.approx(0.7, abs=1e-3)
+
+    # 4. colab-tui lists enabled GCP targets and routes probe via gcp-ssh cleanly
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            ct.subprocess,
+            "run",
+            lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, "", ""),
+        )
+        snap = ct.fetch_snapshot(board_path, sessions_file, tmp_path / "colab.log", skip_live_cli=False)
+    assert any(s.endpoint.startswith("gce://p1/us-central1-b/") for s in snap.sessions)
+    probe_cmds: list[list[str]] = []
+
+    def _fake_probe_pg(cmd: list[str], **kwargs: object) -> tuple[int, str, str, bool]:
+        probe_cmds.append(list(cmd))
+        out = (
+            "===GPU===\nNVIDIA RTX PRO 6000, 92, 42000, 97887, 61, 280, 400\n"
+            "===PROCS===\n123, python3, 41000\n"
+            "===DISK===\n/dev/root 200000000000 50000000000 150000000000 25% /\n"
+        )
+        return 0, out, "", False
+
+    with monkeypatch.context() as mp:
+        mp.setattr(ct, "_run_cmd_pg", _fake_probe_pg)
+        tel = ct.probe_session_gpu("alice-exp-gce", probe_via="rest")
+    assert tel.status == "ok" and tel.via == "gcp-ssh" and tel.gpu_util == 92.0
+    assert probe_cmds[0][:4] == ["gcloud", "compute", "ssh", "gce-g4-1"]
+
+
 
 
 

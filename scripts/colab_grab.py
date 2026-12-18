@@ -1081,6 +1081,140 @@ def parse_pools(raw: str) -> list[str]:
     return pools
 
 
+def _grab_via_gcp(
+    args: argparse.Namespace,
+    *,
+    task_id: str,
+    owner: str,
+    pools: list[str],
+) -> int:
+    """Explicit opt-in GCE VM launcher (`--provider gcp --confirm-gcp`, never auto-triggered)."""
+    if not bool(getattr(args, "confirm_gcp", False)) and os.environ.get("COLAB_TEAM_ALLOW_GCP") != "1":
+        raise SystemExit(
+            "ERROR: `--provider gcp` incurs direct GCP USD billing and is disabled by default; "
+            "pass `--confirm-gcp` (or set COLAB_TEAM_ALLOW_GCP=1) only when Colab CU cannot acquire GPUs."
+        )
+    if "h100" in pools and not bool(getattr(args, "allow_h100", False)):
+        raise SystemExit("ERROR: `--pools h100` on GCP requires explicit `--allow-h100`")
+    if not shutil.which("gcloud"):
+        raise SystemExit("ERROR: `gcloud` CLI not found in PATH")
+
+    tier_key = {"g4": "G4", "a100": "A100", "l4": "L4", "t4": "T4", "h100": "H100"}[pools[0]]
+    cat = cb.GCP_GPU_CATALOG[tier_key]
+    proj = str(getattr(args, "gcp_project", "") or "").strip()
+    if not proj:
+        r_proj = subprocess.run(["gcloud", "config", "get-value", "project"], capture_output=True, text=True, timeout=10)
+        proj = (r_proj.stdout or "").strip()
+    if not proj or proj == "(unset)":
+        raise SystemExit("ERROR: no GCP project configured; pass `--gcp-project <id>` or run `gcloud config set project`")
+
+    zones = [z.strip() for z in str(getattr(args, "gcp_zone", "") or "us-central1-b,us-central1-c,us-central1-a").split(",") if z.strip()]
+    spot = not bool(getattr(args, "gcp_on_demand", False))
+    disk_gb = max(30, int(getattr(args, "gcp_disk_gb", 200) or 200))
+    img_fam = str(getattr(args, "gcp_image_family", "") or "common-cu124-ubuntu-2204").strip()
+    img_proj = str(getattr(args, "gcp_image_project", "") or "deeplearning-platform-release").strip()
+    inst = re.sub(r"[^a-z0-9-]+", "-", f"{task_id}-{pools[0]}").strip("-")[:62] or f"{task_id}-gcp"
+
+    last_err = ""
+    chosen_zone = ""
+    for z in zones:
+        c_cmd = [
+            "gcloud", "compute", "instances", "create", inst,
+            "--project", proj,
+            "--zone", z,
+            "--machine-type", cat["machine_type"],
+            "--boot-disk-size", f"{disk_gb}GB",
+            "--boot-disk-type", "pd-balanced",
+            "--image-family", img_fam,
+            "--image-project", img_proj,
+            "--maintenance-policy", "TERMINATE",
+            "--labels", f"colab-team-owner={owner},colab-team-task={task_id}",
+            "--quiet",
+        ]
+        if cat["accelerator_type"]:
+            c_cmd.extend(["--accelerator", f"type={cat['accelerator_type']},count={cat['accelerator_count']}"])
+        if spot:
+            c_cmd.extend(["--provisioning-model=SPOT", "--instance-termination-action=STOP"])
+        rate_s = cat["hourly_usd_spot"] if spot else cat["hourly_usd_ondemand"]
+        print(
+            f">>> [GCP OPT-IN] Creating {inst} in {proj}/{z} ({cat['machine_type']}, {'spot' if spot else 'ondemand'} ~${rate_s:.2f}/hr)...",
+            file=sys.stderr,
+        )
+        r_cr = subprocess.run(c_cmd, capture_output=True, text=True, timeout=180)
+        if r_cr.returncode == 0:
+            chosen_zone = z
+            break
+        err_txt = (r_cr.stderr or r_cr.stdout or "").strip()
+        last_err = err_txt
+        low_e = err_txt.lower()
+        if "quota" in low_e or "gpus_all_regions" in low_e:
+            print(f"ERROR: GCP quota exhausted in {proj}/{z}: {err_txt}", file=sys.stderr)
+            return 2
+        print(f">>> [GCP OPT-IN] Zone {z} unavailable ({err_txt.splitlines()[-1] if err_txt else r_cr.returncode})", file=sys.stderr)
+
+    if not chosen_zone:
+        print(f"ERROR: GCP instance creation failed across {zones}: {last_err}", file=sys.stderr)
+        return 1
+
+    vram_mib = int(cat["vram_mib"])
+    gpu_info = tier_key
+    target_meta = cb.upsert_gcp_target(
+        inst,
+        {
+            "alias": inst,
+            "project": proj,
+            "zone": chosen_zone,
+            "instance": inst,
+            "gpu": tier_key,
+            "machine_type": cat["machine_type"],
+            "vram_mib": vram_mib,
+            "spot": spot,
+            "remote_dir": f"/content/{task_id}",
+            "created_at": time.time(),
+        },
+    )
+    probe_cmd = cb.build_gcp_ssh_cmd(target_meta, "nvidia-smi --query-gpu=name,memory.total --format=csv,noheader,nounits")
+    for _ in range(6):
+        if _STOP_REQUESTED:
+            break
+        rp = subprocess.run(probe_cmd, capture_output=True, text=True, timeout=25)
+        first = next((ln.strip() for ln in (rp.stdout or "").splitlines() if ln.strip()), "")
+        if rp.returncode == 0 and first:
+            parts = first.split(",")
+            gpu_info = parts[0].strip() or tier_key
+            if len(parts) >= 2:
+                dig = re.sub(r"[^0-9]", "", parts[1])
+                if dig:
+                    vram_mib = int(dig)
+            break
+        time.sleep(5)
+
+    reg_args = [
+        "register", task_id,
+        "--session", inst,
+        "--endpoint", target_meta["endpoint"],
+        "--gpu", tier_key,
+        "--vram", str(vram_mib),
+        "--note", (args.note or f"GCP {cat['machine_type']} (~${target_meta['hourly_usd']:.2f}/hr)").strip(),
+    ]
+    if args.eta_min is not None:
+        reg_args.extend(["--eta-min", str(args.eta_min)])
+    run_board(reg_args)
+    dispatch_wakeups(
+        args,
+        mode="GCP",
+        task_id=task_id,
+        owner=owner,
+        sess=inst,
+        gpu=tier_key,
+        vram_mib=vram_mib,
+        extra_note=f"endpoint={target_meta['endpoint']} rate=~${target_meta['hourly_usd']:.2f}/hr",
+        account=f"gcp:{proj}",
+    )
+    print(f"GRABBED_GCP {inst} endpoint={target_meta['endpoint']} gpu={gpu_info} vram={vram_mib}MiB rate=~${target_meta['hourly_usd']:.2f}/hr")
+    return 0
+
+
 @dataclass
 class _AccountState:
     name: str
@@ -1689,6 +1823,15 @@ def main() -> int:
     ap.add_argument("--wake-t3", default="", help="Optional T3 Code threadId to wake via acp-mcp-call t3_thread_send")
     ap.add_argument("--on-wake-fail", choices=("keep", "hold"), default="keep", help="If all wake hooks fail: keep=preserve GPU (default, anti-false-kill); hold=10m grace hold then auto-stop if unclaimed")
     ap.add_argument("--wake-fail-grace-min", type=float, default=10.0, help="Grace hold minutes used with --on-wake-fail hold (default: 10)")
+    ap.add_argument("--provider", choices=("colab", "gcp"), default="colab", help="Compute backend (default: colab CU ONLY; gcp is strictly opt-in last resort)")
+    ap.add_argument("--confirm-gcp", action="store_true", help="Required confirmation flag to incur direct GCP USD billing when --provider gcp")
+    ap.add_argument("--allow-h100", action="store_true", help="Explicit approval flag required for --pools h100 on GCP")
+    ap.add_argument("--gcp-project", default="", help="Target GCP project ID for --provider gcp (default: active gcloud config project)")
+    ap.add_argument("--gcp-zone", default="us-central1-b,us-central1-c,us-central1-a", help="Comma-separated GCE zone(s) to try for --provider gcp")
+    ap.add_argument("--gcp-on-demand", action="store_true", help="Use on-demand GCE VM instead of default Spot VM when --provider gcp")
+    ap.add_argument("--gcp-disk-gb", type=int, default=200, help="Boot disk size GB for --provider gcp (default: 200)")
+    ap.add_argument("--gcp-image-family", default="common-cu124-ubuntu-2204", help="GCE Deep Learning VM image family")
+    ap.add_argument("--gcp-image-project", default="deeplearning-platform-release", help="GCE Deep Learning VM image project")
     args = ap.parse_args()
 
     # Validate wake-agent config up front before spending time grabbing
@@ -1713,6 +1856,8 @@ def main() -> int:
             "ERROR: mixing 'g4' and 'a100' (40GB) fallback is disabled; "
             "use '--pools g4' (default, 96GB) or explicit '--pools a100' strictly for standalone small experiments (<=40GB)"
         )
+    if args.provider == "gcp":
+        return _grab_via_gcp(args, task_id=task_id, owner=owner, pools=pools)
     prefer = args.prefer.strip().lower()
     if args.min_vram is not None:
         args.min_vram = int(args.min_vram)

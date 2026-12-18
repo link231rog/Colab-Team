@@ -880,6 +880,31 @@ def fetch_snapshot(
         if acct_nm:
             snap.accounts[acct_nm] = acct_info
 
+    if not req_acct:
+        for alias, gt in sorted(cb.load_gcp_targets(enabled_only=True).items()):
+            ep = str(gt.get("endpoint") or "")
+            owner_nm = infer_owner(alias)
+            for rec in snap.active_tasks.values():
+                if (rec.get("session") == alias or (ep and rec.get("endpoint") == ep)) and rec.get("owner"):
+                    owner_nm = str(rec["owner"])
+                    break
+            snap.sessions.append(
+                LiveSession(
+                    name=alias,
+                    endpoint=ep,
+                    hardware=str(gt.get("gpu") or "G4"),
+                    shape="GCP-SPOT" if gt.get("spot", True) else "GCP-ONDEMAND",
+                    variant="GCP",
+                    owner=owner_nm,
+                    est_cu_hr=0.0,
+                    is_unknown=False,
+                    is_local=True,
+                    running_hint=f"~${float(gt.get('hourly_usd') or 0.0):.2f}/hr",
+                    vm_born_at=float(gt.get("created_at") or 0.0),
+                    account=f"gcp:${float(gt.get('hourly_usd') or 0.0):.2f}",
+                )
+            )
+
     if any_bal:
         snap.balance = sum_bal
     snap.usage_rate = sum_rate
@@ -1063,6 +1088,10 @@ def _resolve_probe_exec(
     session: str,
     account: str = "",
 ) -> tuple[list[str], dict[str, str] | None]:
+    gt = cb.resolve_gcp_target(session)
+    if gt is not None and len(args) >= 4 and args[0] == "ssh" and args[3] == "--":
+        remote_cmd = " ".join(shlex.quote(a) for a in args[4:])
+        return cb.build_gcp_ssh_cmd(gt, remote_cmd), os.environ.copy()
     acct = (account or "").strip().lower()
     if not acct and cb.load_accounts():
         acct = cb.resolve_session_account(session)
@@ -2014,6 +2043,13 @@ def probe_session_gpu(
       - ssh: try `colab ssh` first; fall back to `colab exec` on SSH 429 (when allow_exec_fallback=True).
     """
     tel = GpuTelemetry(session=session, probed_at=time.time())
+    probe_sh = _build_probe_sh(remote_log=remote_log, session=session, task_name=task_name)
+    if cb.resolve_gcp_target(session) is not None:
+        res = _probe_via_ssh(tel, session, probe_sh, allow_exec_fallback=False, account=account)
+        if res.via == "ssh":
+            res.via = "gcp-ssh"
+        return res
+
     mode = probe_via if probe_via in ("rest", "exec", "auto", "ssh") else "rest"
 
     acct = (account or "").strip().lower()
@@ -2031,8 +2067,6 @@ def probe_session_gpu(
         )
         if ok_rest:
             return tel
-
-    probe_sh = _build_probe_sh(remote_log=remote_log, session=session, task_name=task_name)
 
     if mode in ("rest", "exec", "auto"):
         rc_ex, out_ex, err_ex = _run_exec_probe(session, probe_sh, account=acct)

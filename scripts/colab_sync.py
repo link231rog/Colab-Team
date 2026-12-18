@@ -124,7 +124,9 @@ def _check_session_owner(session: str, *, allow_team: bool = False, account: str
         raise SystemExit(f"ERROR: invalid session name: {session!r}")
     enforce = (cb.is_shared_board() or os.environ.get("COLAB_BOARD_ENFORCE_OWNER") == "1") and not allow_team
     if enforce:
-        owner = cb.parse_owner(sess)
+        gt = cb.resolve_gcp_target(sess)
+        owner_target = str((gt.get("alias") or gt.get("instance")) if gt else sess)
+        owner = cb.parse_owner(owner_target)
         me = cb.resolve_current_owner(strict=True)
         if owner != me:
             raise SystemExit(
@@ -249,7 +251,15 @@ def _ssh_run_with_429_retry(
     timeout: float = 60.0,
     retry_delay: float = 5.0,
 ) -> subprocess.CompletedProcess[bytes] | subprocess.CompletedProcess[str]:
-    """Run one `colab ssh -s <sess> -- <cmd_str>` routed to owning account with single SSH-429 retry."""
+    """Run one remote SSH command routed either to opt-in GCE target or Colab account SSH (with 429 retry)."""
+    gcp_tgt = cb.resolve_gcp_target(sess)
+    if gcp_tgt is not None:
+        cmd = cb.build_gcp_ssh_cmd(gcp_tgt, cmd_str)
+        env = os.environ.copy()
+        if input_bytes is not None:
+            return subprocess.run(cmd, env=env, input=input_bytes, capture_output=True, timeout=timeout)
+        return subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=timeout)
+
     acct = _resolve_sess_acct(sess, account=account)
     cmd, env = cb.colab_exec_spec("ssh", "-s", sess, "--", cmd_str, account=acct)
     if input_bytes is not None:
@@ -1388,10 +1398,23 @@ def cmd_exec(args: argparse.Namespace) -> int:
                 return 2
             target = str(p)
 
-        cmd, env = cb.colab_exec_spec("exec", "-s", sess, "--timeout", str(args.timeout), "-f", target, account=acct)
+        gcp_tgt = cb.resolve_gcp_target(sess)
         hard_limit = max(1.0, float(args.timeout) + float(args.grace))
-        proc = subprocess.Popen(cmd, env=env, start_new_session=True)
+        if gcp_tgt is not None:
+            cmd = cb.build_gcp_ssh_cmd(gcp_tgt, "python3 -")
+            proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, start_new_session=True)
+            stdin_data = Path(target).read_bytes()
+        else:
+            cmd, env = cb.colab_exec_spec("exec", "-s", sess, "--timeout", str(args.timeout), "-f", target, account=acct)
+            proc = subprocess.Popen(cmd, env=env, start_new_session=True)
+            stdin_data = None
         try:
+            if stdin_data is not None and proc.stdin is not None:
+                try:
+                    proc.stdin.write(stdin_data)
+                    proc.stdin.close()
+                except BrokenPipeError:
+                    pass
             return proc.wait(timeout=hard_limit)
         except subprocess.TimeoutExpired:
             try:
@@ -2309,10 +2332,19 @@ def cmd_sync_vm(args: argparse.Namespace) -> int:
     )
     all_excludes = DEFAULT_SYNC_VM_EXCLUDES + tuple(e.strip() for e in (args.exclude or []) if e.strip())
 
+    if cb.resolve_gcp_target(old_sess) is not None:
+        print(
+            f"ERROR: source VM '{old_sess}' is a GCP/GCE instance without a Colab HTTPS runtime proxy; "
+            "sync via hf:// or gs:// (`watch-sync --once` + `pull`) or `gcloud compute scp`.",
+            file=sys.stderr,
+        )
+        return 2
+
     src_url, src_tok, _ = _load_fresh_proxy_meta(old_sess, account=old_acct, min_ttl_sec=2400.0)
 
     min_free_gb = max(0.0, float(args.min_free_gb))
-    free_gb, free_src = _probe_free_disk_gb_rest(new_sess, account=new_acct)
+    is_new_gcp = cb.resolve_gcp_target(new_sess) is not None
+    free_gb, free_src = (None, "") if is_new_gcp else _probe_free_disk_gb_rest(new_sess, account=new_acct)
     if free_gb is None and min_free_gb > 0 and not args.dry_run:
         free_gb, free_src = _probe_free_disk_gb_ssh(new_sess, account=new_acct, retry_delay=args.retry_delay)
     if min_free_gb > 0 and not args.dry_run:
@@ -2596,6 +2628,153 @@ def _parse_http_mtime(raw: str | None) -> float:
         return 0.0
 
 
+def _pull_from_gce_ssh(
+    gcp_tgt: dict[str, Any],
+    remote_src: str,
+    dest: Path,
+    excludes: tuple[str, ...],
+    includes: tuple[str, ...],
+    *,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Pull incremental non-weight artifacts over `gcloud compute ssh` for opt-in GCE targets."""
+    src_abs = _norm_remote_posix(remote_src)
+    for pref in _UNPACKED_SYMLINK_PREFIXES:
+        if src_abs == pref or src_abs.startswith(pref + "/"):
+            raise SystemExit(f"ERROR: refusing to pull symlink cache dir '{src_abs}'")
+
+    existing_meta: dict[str, list[float]] = {}
+    if dest.is_dir():
+        for p in dest.rglob("*"):
+            if p.is_file():
+                rel = p.relative_to(dest).as_posix()
+                if rel in (_PULL_STATE_FILE, _PULL_DELTA_FILE) or rel.endswith(".pull_part"):
+                    continue
+                try:
+                    st = p.stat()
+                    existing_meta[rel] = [float(st.st_size), float(st.st_mtime)]
+                except OSError:
+                    pass
+
+    cfg_json = json.dumps(
+        {
+            "src": src_abs,
+            "excludes": list(excludes),
+            "includes": list(includes),
+            "existing": existing_meta,
+            "dry_run": bool(dry_run),
+        }
+    )
+    remote_py = (
+        "import base64, fnmatch, io, json, os, sys, tarfile\n"
+        f"cfg = json.loads({cfg_json!r})\n"
+        "root = cfg['src']\n"
+        "excludes = tuple(cfg['excludes'])\n"
+        "includes = tuple(cfg['includes'])\n"
+        "existing = cfg['existing']\n"
+        "dry = bool(cfg['dry_run'])\n"
+        "if not os.path.exists(root):\n"
+        "    print('COLAB_GCE_PULL_ERR:' + root, file=sys.stderr)\n"
+        "    sys.exit(2)\n"
+        "def mglob(nm, rel, pats):\n"
+        "    return any(fnmatch.fnmatch(nm, p) or fnmatch.fnmatch(rel, p) for p in pats)\n"
+        "def wanted(nm, rel):\n"
+        "    if includes:\n"
+        "        return mglob(nm, rel, includes) and not mglob(nm, rel, excludes)\n"
+        "    return not mglob(nm, rel, excludes)\n"
+        "planned, skipped, excluded = [], 0, 0\n"
+        "candidates = []\n"
+        "if os.path.isfile(root):\n"
+        "    candidates.append((root, os.path.basename(root)))\n"
+        "else:\n"
+        "    for dp, dns, fns in os.walk(root, topdown=True, followlinks=False):\n"
+        "        r_dp = '' if dp == root else os.path.relpath(dp, root).replace('\\\\', '/')\n"
+        "        kept = []\n"
+        "        for d in sorted(dns):\n"
+        "            rel_d = f'{r_dp}/{d}' if r_dp else d\n"
+        "            if mglob(d, rel_d, excludes) or mglob(d, rel_d + '/*', excludes):\n"
+        "                excluded += 1\n"
+        "            else:\n"
+        "                kept.append(d)\n"
+        "        dns[:] = kept\n"
+        "        for fn in sorted(fns):\n"
+        "            rel_f = f'{r_dp}/{fn}' if r_dp else fn\n"
+        "            candidates.append((os.path.join(dp, fn), rel_f))\n"
+        "to_send = []\n"
+        "for ap, rel in candidates:\n"
+        "    if os.path.islink(ap) or not os.path.isfile(ap):\n"
+        "        continue\n"
+        "    nm = os.path.basename(ap)\n"
+        "    if not wanted(nm, rel):\n"
+        "        excluded += 1\n"
+        "        continue\n"
+        "    st = os.stat(ap)\n"
+        "    ex = existing.get(rel)\n"
+        "    if ex and int(ex[0]) == int(st.st_size) and (abs(float(ex[1]) - float(st.st_mtime)) <= 2.0 or float(ex[1]) >= float(st.st_mtime)):\n"
+        "        skipped += 1\n"
+        "        continue\n"
+        "    planned.append(rel)\n"
+        "    to_send.append((ap, rel))\n"
+        "print('COLAB_GCE_PULL_JSON:' + json.dumps({'planned': planned, 'skipped': skipped, 'excluded': excluded}))\n"
+        "if not dry and to_send:\n"
+        "    buf = io.BytesIO()\n"
+        "    with tarfile.open(fileobj=buf, mode='w:gz') as tf:\n"
+        "        for ap, rel in to_send:\n"
+        "            tf.add(ap, arcname=rel, recursive=False)\n"
+        "    print('COLAB_GCE_TAR_BASE64:' + base64.b64encode(buf.getvalue()).decode('ascii'))\n"
+    )
+    cmd = cb.build_gcp_ssh_cmd(gcp_tgt, "python3 -")
+    r = subprocess.run(cmd, input=remote_py.encode("utf-8"), capture_output=True, timeout=180.0)
+    out = _decode_output(r.stdout)
+    err = _decode_output(r.stderr).strip()
+    if r.returncode != 0:
+        raise SystemExit(f"ERROR: GCE SSH pull failed on '{src_abs}' (rc={r.returncode}): {err or out[-300:]}")
+    meta_ln = next((ln for ln in out.splitlines() if ln.startswith("COLAB_GCE_PULL_JSON:")), "")
+    if not meta_ln:
+        raise SystemExit(f"ERROR: GCE SSH pull returned no manifest on '{src_abs}'")
+    meta = json.loads(meta_ln.split("COLAB_GCE_PULL_JSON:", 1)[1])
+    planned = list(meta.get("planned") or [])
+    skipped = int(meta.get("skipped") or 0)
+    excluded = int(meta.get("excluded") or 0)
+    downloaded = 0
+    bytes_fetched = 0
+    tar_ln = next((ln for ln in out.splitlines() if ln.startswith("COLAB_GCE_TAR_BASE64:")), "")
+    if not dry_run and tar_ln:
+        raw_tgz = base64.b64decode(tar_ln.split("COLAB_GCE_TAR_BASE64:", 1)[1].strip())
+        bytes_fetched = len(raw_tgz)
+        with tarfile.open(fileobj=io.BytesIO(raw_tgz), mode="r:gz") as tf:
+            for member in tf.getmembers():
+                if not member.isfile():
+                    continue
+                rel = PurePosixPath(member.name.lstrip("/")).as_posix()
+                if ".." in PurePosixPath(rel).parts:
+                    continue
+                dst_path = (dest / rel).resolve()
+                if dest.resolve() not in dst_path.parents and dst_path != dest.resolve():
+                    continue
+                fh = tf.extractfile(member)
+                if fh is None:
+                    continue
+                data = fh.read()
+                dst_path.parent.mkdir(parents=True, exist_ok=True)
+                part = dst_path.with_name(f".{dst_path.name}.pull_part")
+                part.write_bytes(data)
+                if member.mtime > 0:
+                    os.utime(part, (member.mtime, member.mtime))
+                os.replace(part, dst_path)
+                downloaded += 1
+    return {
+        "backend": "gce_ssh",
+        "command": cmd,
+        "downloaded": downloaded,
+        "skipped": skipped,
+        "excluded": excluded,
+        "bytes_fetched": bytes_fetched,
+        "planned_files": planned[:20],
+        "output": "",
+    }
+
+
 def _pull_from_vm_proxy(
     sess: str,
     remote_src: str,
@@ -2606,7 +2785,10 @@ def _pull_from_vm_proxy(
     account: str = "",
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Pull incremental files directly from Colab runtime proxy `/api/contents` + `/files` (zero SSH)."""
+    """Pull incremental files directly from Colab runtime proxy (or GCE SSH for opt-in GCP targets)."""
+    gcp_tgt = cb.resolve_gcp_target(sess)
+    if gcp_tgt is not None:
+        return _pull_from_gce_ssh(gcp_tgt, remote_src, dest, excludes, includes, dry_run=dry_run)
     proxy_url, proxy_tok, _ = _load_fresh_proxy_meta(sess, account=account, min_ttl_sec=1200.0)
     src_abs = _norm_remote_posix(remote_src)
     for pref in _UNPACKED_SYMLINK_PREFIXES:
@@ -5514,7 +5696,14 @@ def cmd_inspect(args: argparse.Namespace) -> int:
             session=sess,
         )
 
-    payload_out = {"session": sess, "task": task_id, "report": report, "evaluation": evaluation}
+    gcp_tgt = cb.resolve_gcp_target(sess)
+    payload_out: dict[str, Any] = {
+        "session": sess,
+        "task": task_id,
+        "provider": "gcp" if gcp_tgt is not None else "colab",
+        "report": report,
+        "evaluation": evaluation,
+    }
     save_rep = (getattr(args, "save_report", "") or "").strip()
     if save_rep:
         sp_out = Path(save_rep).expanduser().resolve()

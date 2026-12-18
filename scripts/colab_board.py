@@ -45,13 +45,14 @@ RESERVED_ACCOUNT_NAMES = frozenset({"all", "auto"})
 SCARCE_GPUS = frozenset({"G4", "A100", "H100"})
 
 
-def is_banned_a100_80g(gpu: str = "", vram_mib: int = 0, endpoint: str = "") -> bool:
-    """Return True if a VM/offer represents a banned A100 80GB (`--high-mem`) allocation."""
+def is_banned_a100_80g(gpu: str = "", vram_mib: int = 0, endpoint: str = "", machine_type: str = "") -> bool:
+    """Return True if a VM/offer represents a banned A100 80GB (`--high-mem` / GCE ultragpu) allocation."""
     g = re.sub(r"[^A-Z0-9]", "", str(gpu or "").upper())
     ep = str(endpoint or "").lower()
-    if "gpu-a100-hm" in ep:
+    mt = str(machine_type or "").lower()
+    if "gpu-a100-hm" in ep or "a2-ultragpu" in mt or "nvidia-a100-80gb" in mt:
         return True
-    if g == "A100" and int(vram_mib or 0) >= 70000:
+    if "A10080" in g or (g == "A100" and int(vram_mib or 0) >= 70000):
         return True
     return False
 GENERIC_OWNERS = frozenset(
@@ -67,18 +68,27 @@ DEFAULT_FINISH_IN_PLACE_ETA_MIN = 45.0
 DEFAULT_SAFE_FINISH_CEIL_H = 11.85
 
 
-def assess_vm_rotation(vm_age_h: float, eta_min: float | None = None) -> dict[str, Any]:
+def assess_vm_rotation(
+    vm_age_h: float,
+    eta_min: float | None = None,
+    *,
+    provider: str = "",
+    endpoint: str = "",
+) -> dict[str, Any]:
     """Classify VM age + remaining ETA into ok | remind | finish_in_place | roll_due | roll_now.
 
     Policy:
+      - GCP / GCE endpoints: no 12h Colab preemption cliff (`gcp_no_cliff`).
       - <10h: healthy (`ok`).
       - 10h..11h: remind only (`remind`) unless remaining ETA finishes safely before 12h (`finish_in_place`).
       - 11h..12h: reserve/grab replacement (`roll_due`), UNLESS remaining ETA is short (<=45m) and finishes
         before ~11.85h (`finish_in_place` — keep running to completion instead of rolling).
       - >=12h: high PayG preemption risk (`roll_now`), unless literally <=15m from completion (`finish_in_place`).
     """
-    age = max(0.0, float(vm_age_h or 0.0))
     rem = max(0.0, float(eta_min)) if eta_min is not None else None
+    if str(provider or "").strip().lower() in ("gcp", "gce") or is_gcp_endpoint(endpoint):
+        return {"state": "gcp_no_cliff", "should_roll": False, "eta_min": rem}
+    age = max(0.0, float(vm_age_h or 0.0))
     finish_h = (age + rem / 60.0) if rem is not None else None
 
     if age < DEFAULT_WARN_AGE_H:
@@ -352,6 +362,175 @@ def sync_cache_path(bp: Path | None = None) -> Path:
     if env_p:
         return Path(env_p).expanduser()
     return (bp or board_path()).parent / "sync_status.json"
+
+
+GCP_GPU_CATALOG: dict[str, dict[str, Any]] = {
+    "G4": {"gpu": "G4", "machine_type": "g4-standard-48", "accelerator_type": "", "accelerator_count": 0, "vram_mib": 96000, "hourly_usd_spot": 1.60, "hourly_usd_ondemand": 4.00},
+    "A100": {"gpu": "A100", "machine_type": "a2-highgpu-1g", "accelerator_type": "", "accelerator_count": 0, "vram_mib": 40960, "hourly_usd_spot": 1.10, "hourly_usd_ondemand": 3.67},
+    "L4": {"gpu": "L4", "machine_type": "g2-standard-8", "accelerator_type": "", "accelerator_count": 0, "vram_mib": 23040, "hourly_usd_spot": 0.28, "hourly_usd_ondemand": 0.84},
+    "T4": {"gpu": "T4", "machine_type": "n1-standard-8", "accelerator_type": "nvidia-tesla-t4", "accelerator_count": 1, "vram_mib": 15360, "hourly_usd_spot": 0.14, "hourly_usd_ondemand": 0.55},
+    "H100": {"gpu": "H100", "machine_type": "a3-highgpu-1g", "accelerator_type": "", "accelerator_count": 0, "vram_mib": 81920, "hourly_usd_spot": 3.50, "hourly_usd_ondemand": 10.50},
+}
+
+
+def is_gcp_endpoint(endpoint: str) -> bool:
+    ep = str(endpoint or "").strip().lower()
+    return ep.startswith("gce://") or ep.startswith("gcp://")
+
+
+def parse_gce_uri(raw: str) -> dict[str, str] | None:
+    """Parse `gce://[project/]<zone>/<[user@]instance>` into normalized fields."""
+    s = str(raw or "").strip()
+    low = s.lower()
+    if not (low.startswith("gce://") or low.startswith("gcp://")):
+        return None
+    parts = [p for p in s[6:].strip("/").split("/") if p]
+    if len(parts) == 2:
+        project, zone, inst_raw = "", parts[0], parts[1]
+    elif len(parts) == 3:
+        project, zone, inst_raw = parts[0], parts[1], parts[2]
+    else:
+        return None
+    ssh_user, instance = (inst_raw.split("@", 1) if "@" in inst_raw else ("", inst_raw))
+    if not zone or not instance:
+        return None
+    ep = f"gce://{project}/{zone}/{instance}" if project else f"gce://{zone}/{instance}"
+    return {"project": project.strip(), "zone": zone.strip(), "instance": instance.strip(), "ssh_user": ssh_user.strip(), "endpoint": ep}
+
+
+def gcp_path() -> Path:
+    env_p = os.environ.get("COLAB_GCP_FILE", "").strip()
+    if env_p:
+        return Path(env_p).expanduser()
+    return _default_sessions_file().parent / "gcp.json"
+
+
+def _load_gcp_doc() -> dict[str, Any]:
+    gp = gcp_path()
+    if not gp.exists():
+        return {"targets": {}}
+    try:
+        raw = json.loads(gp.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return {"targets": {}}
+        tmap = raw.get("targets") if isinstance(raw.get("targets"), dict) else {}
+        return {"targets": {str(k).strip(): v for k, v in tmap.items() if isinstance(v, dict)}}
+    except Exception:
+        return {"targets": {}}
+
+
+def _save_gcp_doc(doc: dict[str, Any]) -> None:
+    gp = gcp_path()
+    gp.parent.mkdir(parents=True, exist_ok=True)
+    _atomic_write_json(gp, doc, file_mode=0o600, prefix=".gcp_")
+
+
+def _normalize_gcp_target(alias: str, raw: dict[str, Any]) -> dict[str, Any]:
+    gpu = re.sub(r"[^A-Z0-9]", "", str(raw.get("gpu") or "").upper()) or "G4"
+    cat = GCP_GPU_CATALOG.get(gpu, GCP_GPU_CATALOG["G4"])
+    spot = bool(raw.get("spot", True))
+    proj = str(raw.get("project") or "").strip()
+    zone = str(raw.get("zone") or "").strip()
+    inst = str(raw.get("instance") or alias).strip()
+    ep = str(raw.get("endpoint") or "").strip() or (f"gce://{proj}/{zone}/{inst}" if proj and zone else (f"gce://{zone}/{inst}" if zone else ""))
+    default_usd = float(cat["hourly_usd_spot"] if spot else cat["hourly_usd_ondemand"])
+    try:
+        hourly = float(raw["hourly_usd"]) if raw.get("hourly_usd") is not None else default_usd
+    except (TypeError, ValueError):
+        hourly = default_usd
+    return {
+        "alias": str(raw.get("alias") or alias).strip(),
+        "provider": "gcp",
+        "project": proj,
+        "zone": zone,
+        "instance": inst,
+        "ssh_user": str(raw.get("ssh_user") or "").strip(),
+        "iap": bool(raw.get("iap", False)),
+        "gpu": gpu,
+        "machine_type": str(raw.get("machine_type") or cat["machine_type"]).strip(),
+        "vram_mib": int(raw.get("vram_mib") or cat["vram_mib"]),
+        "spot": spot,
+        "hourly_usd": max(0.0, hourly),
+        "remote_dir": str(raw.get("remote_dir") or f"/content/{alias}").strip(),
+        "endpoint": ep,
+        "enabled": bool(raw.get("enabled", True)),
+        "created_at": float(raw.get("created_at") or 0.0),
+    }
+
+
+def load_gcp_targets(*, enabled_only: bool = False) -> dict[str, dict[str, Any]]:
+    doc = _load_gcp_doc()
+    return {
+        alias: norm
+        for alias, item in doc.get("targets", {}).items()
+        for norm in (_normalize_gcp_target(alias, item),)
+        if not enabled_only or norm.get("enabled", True)
+    }
+
+
+def upsert_gcp_target(alias: str, spec: dict[str, Any]) -> dict[str, Any]:
+    norm = _normalize_gcp_target(alias, spec)
+    if is_banned_a100_80g(norm["gpu"], norm["vram_mib"], norm["endpoint"], norm["machine_type"]):
+        raise ValueError(f"A100 80GB is BANNED ({norm['machine_type']} / {norm['vram_mib']} MiB); use G4 or standalone <=40GB A100")
+    doc = _load_gcp_doc()
+    doc.setdefault("targets", {})[norm["alias"]] = norm
+    _save_gcp_doc(doc)
+    return norm
+
+
+def resolve_gcp_target(session: str = "", *, endpoint: str = "", task_id: str = "") -> dict[str, Any] | None:
+    """Resolve explicit `gce://...` URI, bound `gcp.json` target, or board GCE endpoint (opt-in only)."""
+    targets = load_gcp_targets(enabled_only=False)
+    for cand in (endpoint, session):
+        parsed = parse_gce_uri(cand)
+        if parsed is not None:
+            for t in targets.values():
+                if t.get("instance") == parsed["instance"] and t.get("zone") == parsed["zone"] and (not parsed["project"] or t.get("project") == parsed["project"]):
+                    merged = dict(t)
+                    if parsed.get("ssh_user"):
+                        merged["ssh_user"] = parsed["ssh_user"]
+                    return merged
+            return _normalize_gcp_target(parsed["instance"], parsed)
+    s_clean = str(session or "").strip()
+    if s_clean:
+        if s_clean in targets:
+            return targets[s_clean]
+        for t in targets.values():
+            if t.get("instance") == s_clean:
+                return t
+    raw_b = _read_board_unlocked_raw()
+    for bucket in ("active", "offers"):
+        m = raw_b.get(bucket)
+        if isinstance(m, dict):
+            for k, v in m.items():
+                if isinstance(v, dict) and ((s_clean and (v.get("session") == s_clean or k == s_clean)) or (task_id and k == task_id)):
+                    parsed = parse_gce_uri(str(v.get("endpoint") or ""))
+                    if parsed is not None:
+                        base = _normalize_gcp_target(s_clean or parsed["instance"], parsed)
+                        if v.get("gpu"):
+                            base["gpu"] = str(v["gpu"])
+                        if v.get("vram_mib"):
+                            base["vram_mib"] = int(v["vram_mib"])
+                        return base
+    return None
+
+
+def build_gcp_ssh_cmd(target: dict[str, Any], remote_cmd: str = "") -> list[str]:
+    """Build non-interactive `gcloud compute ssh` argv for a resolved GCP target."""
+    inst = str(target.get("instance") or "").strip()
+    zone = str(target.get("zone") or "").strip()
+    proj = str(target.get("project") or "").strip()
+    user = str(target.get("ssh_user") or "").strip()
+    dest = f"{user}@{inst}" if user else inst
+    cmd = ["gcloud", "compute", "ssh", dest, "--zone", zone]
+    if proj:
+        cmd.extend(["--project", proj])
+    if target.get("iap"):
+        cmd.append("--tunnel-through-iap")
+    cmd.append("--quiet")
+    if remote_cmd:
+        cmd.extend(["--command", remote_cmd])
+    return cmd
 
 
 def _atomic_write_json(target: Path, payload: Any, *, file_mode: int, prefix: str = ".tmp_") -> None:
@@ -671,6 +850,9 @@ def resolve_endpoint(session_name: str, explicit_ep: str = "", *, account: str =
     ep = explicit_ep.strip()
     if ep:
         return ep
+    gt = resolve_gcp_target(session_name)
+    if gt is not None and gt.get("endpoint"):
+        return str(gt["endpoint"])
     ep = lookup_local_endpoint(session_name, account=account)
     if ep:
         return ep
@@ -1067,6 +1249,8 @@ def reconcile_live_active(
             continue
         sess = str(rec.get("session") or "")
         ep = str(rec.get("endpoint") or "")
+        if is_gcp_endpoint(ep):
+            continue
         rec_owner = str(rec.get("owner") or "")
         if ep:
             if ep not in live_eps and (not sess or sess not in live_names):
@@ -2080,6 +2264,20 @@ def _warn_if_unsynced_on_finish(
         )
 
 
+def _safe_stop_msg(sess: str, endpoint: str, suffix: str = "") -> str:
+    """Format SAFE_TO_STOP message with explicit billing-stop reminder for GCE compatibility sessions."""
+    gt = resolve_gcp_target(sess, endpoint=endpoint)
+    if gt is not None and gt.get("zone") and gt.get("instance"):
+        proj_s = f" --project {gt['project']}" if gt.get("project") else ""
+        rate_s = f"${gt['hourly_usd']:.2f}/hr" if gt.get("hourly_usd") else "USD/hr"
+        return (
+            f"SAFE_TO_STOP_GCP {sess} (continuous {rate_s} GCP billing — run "
+            f"`gcloud compute instances stop {gt['instance']} --zone {gt['zone']}{proj_s}` "
+            f"or `delete`{('; ' + suffix) if suffix else ''})"
+        )
+    return f"SAFE_TO_STOP {sess}" + (f" ({suffix})" if suffix else "")
+
+
 def cmd_finish(args: argparse.Namespace) -> int:
     task_id, owner = resolve_task_and_owner(args.task)
     now = now_ts()
@@ -2355,9 +2553,9 @@ def cmd_finish(args: argparse.Namespace) -> int:
             return 4
 
     if vm_expired:
-        print(f"SAFE_TO_STOP {sess} (vm_age={vm_age_h:.1f}h >= {max_age_h:.1f}h; rotate to fresh VM)")
+        print(_safe_stop_msg(sess, endpoint, f"vm_age={vm_age_h:.1f}h >= {max_age_h:.1f}h; rotate to fresh VM"))
     else:
-        print(f"SAFE_TO_STOP {sess}")
+        print(_safe_stop_msg(sess, endpoint))
     mark_sync_ended(task_id=task_id, session=sess, endpoint=endpoint, clean_stop=True, reason="stopped", now=now)
     return 3
 
@@ -2720,7 +2918,7 @@ def cmd_reap(args: argparse.Namespace) -> int:
                 st.setdefault("prestage_for", {}).pop(vkey, None)
                 if off.get("return_hold"):
                     st.setdefault("vm_return_queue", {}).pop(vkey, None)
-            print(f"SAFE_TO_STOP {sess}")
+            print(_safe_stop_msg(sess, str(off.get("endpoint") or "")))
             mark_sync_ended(
                 task_id=str(off.get("from_task") or task_id),
                 session=sess,
@@ -2739,7 +2937,7 @@ def cmd_reap(args: argparse.Namespace) -> int:
                     print(f"ALREADY_CLAIMED {sess} by={rec.get('task', '?')} (DO NOT STOP)")
                     return 0
 
-    print(f"SAFE_TO_STOP {sess}")
+    print(_safe_stop_msg(sess, ep))
     mark_sync_ended(task_id=task_id, session=sess, endpoint=ep, clean_stop=True, reason="stopped", now=now)
     return 3
 
@@ -2863,6 +3061,17 @@ def cmd_show(args: argparse.Namespace) -> int:
             if sess_ok and probed_accts is not None and acct:
                 probed_accts.add(acct)
 
+    gcp_targets = load_gcp_targets(enabled_only=False)
+    if gcp_targets:
+        print("\n=== GCP COMPAT (OPT-IN ONLY; LAST RESORT) ===")
+        for alias, gt in sorted(gcp_targets.items()):
+            state = "enabled" if gt.get("enabled", True) else "disabled"
+            tier = "spot" if gt.get("spot", True) else "ondemand"
+            proj_s = f" proj={gt['project']}" if gt.get("project") else ""
+            print(
+                f"  [{alias}] {gt['endpoint']}{proj_s} | {gt['gpu']} {gt['vram_mib']}MiB ({tier} ~${gt['hourly_usd']:.2f}/hr) | {state}"
+            )
+
     print("\n=== ACTIVE TASKS ===")
     if not active:
         print("  (none)")
@@ -2877,14 +3086,15 @@ def cmd_show(args: argparse.Namespace) -> int:
         elif a.get("phase") == "dev":
             st_s = f" {a['stage']}" if a.get("stage") else ""
             prog_s = f" | [DEV{st_s}]"
+        ep = str(a.get("endpoint") or "")
+        is_gcp = is_gcp_endpoint(ep)
         stale_s = ""
         a_acct = str(a.get("account") or "").strip().lower()
-        if live_names is not None and live_eps is not None:
+        if live_names is not None and live_eps is not None and not is_gcp:
             if probed_accts is None or not a_acct or a_acct in probed_accts:
-                ep = str(a.get("endpoint") or "")
                 if ep and ep not in live_eps and a.get("session") not in live_names:
                     stale_s = " [STALE — run `colab-board sync`]"
-        vkey = vm_pin_key(str(a.get("endpoint") or ""), str(a.get("session") or ""))
+        vkey = vm_pin_key(ep, str(a.get("session") or ""))
         ret_pins = [str(p.get("task") or "") for p in vm_ret.get(vkey, []) if isinstance(p, dict) and p.get("task") != a.get("task")]
         ret_s = f" [next→{ret_pins[0]}]" if ret_pins else ""
         pre_rec = pre_map.get(vkey)
@@ -2893,9 +3103,13 @@ def cmd_show(args: argparse.Namespace) -> int:
         vm_age_h = max(0.0, (now - vm_born) / 3600.0)
         up_s = fmt_age(vm_born, now).removesuffix(" ago")
         eta_rem_m = max(0.0, (float(a["eta_at"]) - now) / 60.0) if a.get("eta_at") else None
-        rot = assess_vm_rotation(vm_age_h, eta_rem_m)
+        rot = assess_vm_rotation(vm_age_h, eta_rem_m, endpoint=ep)
         rstate = rot["state"]
-        if rstate == "roll_now":
+        if rstate == "gcp_no_cliff":
+            gt = resolve_gcp_target(str(a.get("session") or ""), endpoint=ep)
+            rate_s = f"~${gt['hourly_usd']:.2f}/hr" if gt else "USD/hr"
+            roll_s = f" [GCP {rate_s} · no-12h]"
+        elif rstate == "roll_now":
             roll_s = f" [ROLL_NOW {vm_age_h:.1f}h>=12h!]"
         elif rstate == "roll_due":
             roll_s = f" [ROLL_DUE {vm_age_h:.1f}h>={DEFAULT_MAX_AGE_H:g}h!]"
@@ -3506,6 +3720,87 @@ def cmd_account(args: argparse.Namespace) -> int:
     raise SystemExit(f"ERROR: unknown account subcommand: {action}")
 
 
+def cmd_gcp(args: argparse.Namespace) -> int:
+    """Manage opt-in GCE direct-billing compatibility targets (never auto-used by default)."""
+    action = str(getattr(args, "gcp_cmd", "") or "status")
+    if action == "status":
+        targets = load_gcp_targets(enabled_only=False)
+        print(
+            f"GCP_COMPAT mode=opt-in_only auto_overflow=disabled targets={len(targets)} file={gcp_path()} "
+            f"(NEVER creates or bills GCP unless explicitly requested via --provider gcp --confirm-gcp or gce://...)"
+        )
+        return 0
+    if action == "bind":
+        alias = str(args.alias).strip()
+        if not alias or alias.startswith("-"):
+            raise SystemExit(f"ERROR: invalid alias {args.alias!r}")
+        gpu_key = re.sub(r"[^A-Z0-9]", "", str(args.gpu or "G4").upper())
+        if gpu_key == "A10080" or is_banned_a100_80g(args.gpu, int(args.vram or 0), "", args.machine_type or ""):
+            raise SystemExit("ERROR: A100 80GB is BANNED; use G4 (96GB) or standalone <=40GB A100")
+        zone = str(args.zone).strip()
+        inst = str(args.instance or alias).strip()
+        proj = str(args.project or "").strip()
+        if not zone or not inst:
+            raise SystemExit("ERROR: --zone and --instance are required")
+        spec: dict[str, Any] = {
+            "alias": alias,
+            "project": proj,
+            "zone": zone,
+            "instance": inst,
+            "ssh_user": str(args.ssh_user or "").strip(),
+            "iap": bool(args.iap),
+            "gpu": gpu_key,
+            "machine_type": str(args.machine_type or "").strip(),
+            "vram_mib": int(args.vram) if args.vram is not None else 0,
+            "spot": not bool(args.on_demand),
+            "hourly_usd": args.hourly_usd,
+            "remote_dir": str(args.remote_dir or f"/content/{alias}").strip(),
+            "enabled": not bool(args.disable),
+            "created_at": now_ts(),
+        }
+        try:
+            saved = upsert_gcp_target(alias, spec)
+        except ValueError as exc:
+            raise SystemExit(f"ERROR: {exc}")
+        tier = "spot" if saved["spot"] else "ondemand"
+        print(
+            f"GCP_BOUND {saved['alias']} -> {saved['endpoint']} gpu={saved['gpu']} "
+            f"vram={saved['vram_mib']}MiB ({tier} ~${saved['hourly_usd']:.2f}/hr; opt-in only)"
+        )
+        return 0
+    if action in ("list", "ls"):
+        targets = load_gcp_targets(enabled_only=False)
+        print(f"GCP targets ({gcp_path()}; opt-in only, never used automatically):")
+        if not targets:
+            print("  (none)")
+            return 0
+        for alias, gt in sorted(targets.items()):
+            live_s = ""
+            if getattr(args, "live", False) and gt.get("zone") and gt.get("instance"):
+                d_cmd = ["gcloud", "compute", "instances", "describe", gt["instance"], "--zone", gt["zone"], "--format=value(status,machineType.basename())", "--quiet"]
+                if gt.get("project"):
+                    d_cmd.extend(["--project", gt["project"]])
+                try:
+                    r = subprocess.run(d_cmd, capture_output=True, text=True, timeout=15)
+                    live_s = f" live={r.stdout.strip() or 'unknown'}" if r.returncode == 0 else f" live=err({r.returncode})"
+                except Exception as exc:
+                    live_s = f" live=err({exc})"
+            tier = "spot" if gt.get("spot", True) else "ondemand"
+            st_lbl = "enabled" if gt.get("enabled", True) else "disabled"
+            print(f"  [{alias}] {gt['endpoint']} | {gt['gpu']} {gt['vram_mib']}MiB ({tier} ~${gt['hourly_usd']:.2f}/hr) | {st_lbl}{live_s}")
+        return 0
+    if action == "unbind":
+        alias = str(args.alias).strip()
+        doc = _load_gcp_doc()
+        removed = doc.get("targets", {}).pop(alias, None)
+        if removed is None:
+            raise SystemExit(f"ERROR: unknown GCP alias '{alias}'")
+        _save_gcp_doc(doc)
+        print(f"GCP_UNBOUND {alias}")
+        return 0
+    raise SystemExit(f"ERROR: unknown gcp action: {action}")
+
+
 def cmd_colab(args: argparse.Namespace) -> int:
     """Run raw `colab` CLI command routed cleanly to explicit --account or owning session."""
     raw = list(getattr(args, "colab_args", []) or [])
@@ -3741,6 +4036,37 @@ def main() -> int:
     pa_us = sub_acct.add_parser("uninstall-shim", help="Restore original `colab` binary/symlink")
     pa_us.add_argument("--bin-dir", default="", help="Target bin directory (default: $COLAB_TEAM_BIN_DIR or ~/.local/bin)")
     pa_us.set_defaults(fn=cmd_account)
+
+    p_gcp = sub.add_parser("gcp", help="Manage opt-in GCP/GCE direct-billing compatibility targets (last-resort only)")
+    sub_gcp = p_gcp.add_subparsers(dest="gcp_cmd", required=True)
+
+    pg_st = sub_gcp.add_parser("status", help="Show opt-in GCP guardrails and target count")
+    pg_st.set_defaults(fn=cmd_gcp)
+
+    pg_bind = sub_gcp.add_parser("bind", help="Bind an existing GCE VM alias for `colab-sync`/`colab-top` compatibility")
+    pg_bind.add_argument("alias", help="Local session alias (recommended: <owner>-<task>-gce)")
+    pg_bind.add_argument("--instance", default="", help="GCE instance name (default: alias)")
+    pg_bind.add_argument("--zone", required=True, help="GCE zone (e.g. us-central1-b)")
+    pg_bind.add_argument("--project", default="", help="Optional GCP project ID")
+    pg_bind.add_argument("--ssh-user", default="", help="Optional SSH username")
+    pg_bind.add_argument("--iap", action="store_true", help="Connect via --tunnel-through-iap")
+    pg_bind.add_argument("--gpu", default="G4", help="GPU tier label (G4|A100|L4|T4|H100; A100 80G banned)")
+    pg_bind.add_argument("--machine-type", default="", help="Optional GCE machine type override")
+    pg_bind.add_argument("--vram", type=int, default=None, help="Optional VRAM MiB override")
+    pg_bind.add_argument("--hourly-usd", type=float, default=None, help="Optional estimated USD/hr rate")
+    pg_bind.add_argument("--on-demand", action="store_true", help="Mark as on-demand billing (default: spot)")
+    pg_bind.add_argument("--remote-dir", default="", help="Default remote workdir on VM")
+    pg_bind.add_argument("--disable", action="store_true", help="Save disabled without removing")
+    pg_bind.set_defaults(fn=cmd_gcp)
+
+    for ls_nm in ("list", "ls"):
+        pg_ls = sub_gcp.add_parser(ls_nm, help="List bound GCP compatibility targets")
+        pg_ls.add_argument("--live", action="store_true", help="Query `gcloud compute instances describe` for each bound target")
+        pg_ls.set_defaults(fn=cmd_gcp)
+
+    pg_un = sub_gcp.add_parser("unbind", help="Unbind a GCP compatibility alias")
+    pg_un.add_argument("alias")
+    pg_un.set_defaults(fn=cmd_gcp)
 
     p_clb = sub.add_parser("colab", help="Run a raw `colab` CLI command explicitly routed to an account or owning session")
     p_clb.add_argument("--account", default="", help="Explicit account name")
