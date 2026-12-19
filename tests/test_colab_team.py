@@ -5887,6 +5887,124 @@ def test_gcp_opt_in_compatibility_layer(tmp_path: Path, monkeypatch, capsys) -> 
     assert probe_cmds[0][:4] == ["gcloud", "compute", "ssh", "gce-g4-1"]
 
 
+def test_colab_sync_keepalive_lifecycle_and_autostop(tmp_path: Path, monkeypatch, capsys) -> None:
+    """Verify official TFE /keep-alive/ headers, timeout/401/403/404 handling, status/stop, and board auto-stop."""
+    import colab_board as cb
+    import colab_sync as cs
+
+    board_path = tmp_path / "board.json"
+    ka_dir = tmp_path / "keepalive"
+    sessions_file = tmp_path / "sessions.json"
+    sync_cache = tmp_path / "sync_status.json"
+    gcp_file = tmp_path / "gcp.json"
+    monkeypatch.setenv("COLAB_BOARD_FILE", str(board_path))
+    monkeypatch.setenv("COLAB_KEEPALIVE_DIR", str(ka_dir))
+    monkeypatch.setenv("COLAB_SESSIONS_FILE", str(sessions_file))
+    monkeypatch.setenv("COLAB_SYNC_CACHE_FILE", str(sync_cache))
+    monkeypatch.setenv("COLAB_GCP_FILE", str(gcp_file))
+    monkeypatch.setenv("COLAB_OWNER", "alice")
+    sessions_file.write_text(
+        json.dumps({"alice-web-g4": {"name": "alice-web-g4", "endpoint": "gpu-g4-s-test-ep1"}}),
+        encoding="utf-8",
+    )
+
+    seen_reqs: list[tuple[str, dict[str, str]]] = []
+    mode = {"seq": ["ok"]}
+
+    class _FakeResp:
+        def __init__(self, status: int = 200, body: bytes = b"") -> None:
+            self.status = status
+            self._body = body
+
+        def read(self) -> bytes:
+            return self._body
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def _fake_urlopen(req, timeout=10.0):
+        import urllib.error as _ue
+        hdrs = {k.lower(): v for k, v in req.header_items()}
+        seen_reqs.append((req.full_url, hdrs))
+        if "/assignments" in req.full_url:
+            body = b")]}'\n" + json.dumps({"assignments": mode.get("assignments", [])}).encode("utf-8")
+            return _FakeResp(200, body)
+        nxt = mode["seq"].pop(0) if mode["seq"] else "ok"
+        if nxt == "ok":
+            return _FakeResp(200, b"")
+        if nxt == "timeout":
+            raise TimeoutError("timed out")
+        if nxt == "401":
+            raise _ue.HTTPError(req.full_url, 401, "Unauthorized", None, None)
+        if nxt == "403":
+            raise _ue.HTTPError(req.full_url, 403, "Forbidden", None, None)
+        if nxt == "404":
+            raise _ue.HTTPError(req.full_url, 404, "Not Found", None, None)
+        return _FakeResp(200, b"")
+
+    monkeypatch.setattr(cs.urllib.request, "urlopen", _fake_urlopen)
+    tok_calls = {"n": 0}
+
+    def _fake_tok(account: str = "") -> tuple[str, float]:
+        tok_calls["n"] += 1
+        return f"tok-{tok_calls['n']}", time.time() + 3600.0
+
+    monkeypatch.setattr(cs, "_fetch_account_access_token", _fake_tok)
+
+    # 1. `once` sends exact TFE URL + X-Colab-Tunnel: Google + Bearer token
+    rc_once = cs.main(["keepalive", "once", "-s", "alice-web-g4"])
+    assert rc_once == 0
+    assert "KEEPALIVE_OK sess=alice-web-g4 ep=gpu-g4-s-test-ep1" in capsys.readouterr().out
+    assert seen_reqs[0][0] == "https://colab.research.google.com/tun/m/gpu-g4-s-test-ep1/keep-alive/?authuser=0"
+    assert seen_reqs[0][1].get("x-colab-tunnel") == "Google"
+    assert seen_reqs[0][1].get("authorization") == "Bearer tok-1"
+
+    # 2. Read timeout counts as accepted by TFE
+    mode["seq"] = ["timeout"]
+    ok_t, code_t, _ = cs._colab_ping_keepalive_http("gpu-g4-s-test-ep1", "tok-x")
+    assert ok_t is True and code_t == "read_timeout"
+
+    # 3. 401 refreshes token & retries once; succeeds
+    mode["seq"] = ["401", "ok"]
+    rc_r = cs._run_keepalive_loop("alice-web-g4", "gpu-g4-s-test-ep1", interval_sec=15.0, max_pings=1)
+    assert rc_r == 0 and tok_calls["n"] >= 3
+    st_p = cb.keepalive_state_path(session="alice-web-g4", endpoint="gpu-g4-s-test-ep1")
+    st_obj = json.loads(st_p.read_text(encoding="utf-8"))
+    assert st_obj["pings_ok"] == 1 and st_obj["last_status"] == "ok:200"
+
+    # 4. 403 exits 2 loudly with fatal_403
+    mode["seq"] = ["403"]
+    assert cs._run_keepalive_loop("alice-web-g4", "gpu-g4-s-test-ep1", interval_sec=15.0, max_pings=1) == 2
+    assert json.loads(st_p.read_text(encoding="utf-8"))["last_status"] == "fatal_403"
+
+    # 5. 404 removes state file cleanly (VM gone)
+    mode["seq"] = ["404"]
+    assert cs._run_keepalive_loop("alice-web-g4", "gpu-g4-s-test-ep1", interval_sec=15.0, max_pings=1) == 0
+    assert not st_p.exists()
+
+    # 6. `status --json` + `mark_sync_ended`: handoff preserves state, stopped clears it
+    cb._atomic_write_json(
+        st_p,
+        {"pid": os.getpid(), "session": "alice-web-g4", "endpoint": "gpu-g4-s-test-ep1", "account": "default", "pings_ok": 2, "pings_err": 0, "last_ok_at": time.time(), "last_status": "ok:200"},
+        file_mode=0o600,
+    )
+    assert cs.main(["keepalive", "status", "--json"]) == 0
+    rows = json.loads(capsys.readouterr().out)
+    assert len(rows) == 1 and rows[0]["endpoint"] == "gpu-g4-s-test-ep1"
+    monkeypatch.setattr(cb, "_pid_is_keepalive", lambda pid: False)
+    cb.mark_sync_ended(session="alice-web-g4", endpoint="gpu-g4-s-test-ep1", reason="handoff")
+    assert st_p.exists()
+    cb.mark_sync_ended(session="alice-web-g4", endpoint="gpu-g4-s-test-ep1", reason="stopped")
+    assert not st_p.exists()
+
+    # 7. GCP endpoint skipped cleanly
+    rc_g = cs.main(["keepalive", "once", "--endpoint", "gce://p1/us-central1-b/vm1"])
+    assert rc_g == 0 and "KEEPALIVE_SKIPPED" in capsys.readouterr().out
+
+
 
 
 

@@ -77,6 +77,8 @@ colab-sync audit-data ./data/train.jsonl --eval-dataset ./data/eval.jsonl --out 
 colab-sync push -s alice-sft-g4 .                          # Zero xattrs, excludes data/, 20 MiB cap
 colab-sync launch -s alice-sft-g4 ./scripts/setup_run.sh --audit-file ./data_audit.json \
   --sync-every 15 --sync-src /content/alice-sft/runs --sync-dst hf://buckets/org/bucket/alice-sft/runs
+colab-sync keepalive start -s alice-sft-g4                 # Adopted web / detached VM TFE /keep-alive/ daemon (close browser tab)
+colab-sync keepalive status                                # Check active keep-alive PIDs & last ping age
 colab-sync inspect -s alice-sft-g4 --local-spec ./patrol_spec.json --update-board --save-report ./patrol.json
 colab-sync inspect -s alice-sft-g4 --packet --spec-file ./configs/exp.yaml   # Boundary First-Unit Red-Team Evidence Packet
 colab-sync pull -s alice-sft-g4 --dest ./local_results/alice-sft [--analyze-cmd "..."]  # 30m 0-CU incremental pull + local data measurement

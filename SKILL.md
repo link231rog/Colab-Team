@@ -29,6 +29,7 @@ Coordinate shared Google Colab PayG GPUs. Run `colab help <cmd>` for upstream fl
   - `>=11h` (`ROLL11h`): If finishing cleanly before `12h` (`<=45m` left, `age + ETA <= 11.85h`), keep running (`FINISH_IN_PLACE`, `<=15m` sync). Else `colab-grab <task> --roll-from <old>`, `colab-sync sync-vm`, flush `watch-sync --once`, cut over. Never hand `>=11h` VMs to new tasks (`--max-age-h 11.0`).
 - **Pre-Flight Gate**: Run `colab-sync audit-data <data> --out ./data_audit.json`, read 3 printed samples, block launch with `--audit-file`. Parallel-run `<=10m` E2E `L4` pilot (`<task>-pilot` or `--dev-l4`) before full scale.
 - **Off-Machine Sync & 30m Local Pull**: `/content` wipes on stop. `launch`/`watch-sync`/`prestage` auto-inject HF token via stdin (`0600`) + pin `HF_TOKEN_PATH="$HOME/.cache/huggingface/token"` (`--no-hf-auth` opt-out; `colab-sync auth-hf` for ad-hoc SSH).
+  - **TFE Keep-Alive (prevents 90m idle pruning)**: `google-colab-cli 0.8.0` has no keep-alive daemon. `launch` auto-starts `colab-sync keepalive` (`GET /tun/m/<ep>/keep-alive/` + `X-Colab-Tunnel: Google`, `--no-keepalive` opt-out). **For web-created/adopted VMs: run `colab-sync keepalive start -s <sess>` and close the browser tab.** Auto-stops on `SAFE_TO_STOP` / VM gone.
   - `>30m` runs: `launch --sync-every 15 --sync-src /content/<task>/runs --sync-dst hf://buckets/<ns>/<bkt>/<task>/runs` (`last_sync.json` RPO).
   - `<=30m` / pre-release: `watch-sync --once`.
   - **Every 30m: run `colab-sync pull -s <sess> --dest ./local_results/<task>` (0-CU HF/cloud or VM proxy, skips `*.safetensors`/`*.pt`/`*.bin` unless `--include-weights`) + analyze actual new local data.**
@@ -42,7 +43,7 @@ Coordinate shared Google Colab PayG GPUs. Run `colab help <cmd>` for upstream fl
    - `colab-grab <owner>-<task> --max-min 120 --eta-min <min> &` (`parallel` multi-account default; `--pools a100` for small `<=40 GB` only; `--dev-l4`; `--roll-from <old>`).
    - Full slots? `colab-board reserve <task>` + `colab-sync prestage -s <target> --task <task> --local-dir . --script prestage.sh`.
    - Pin preinstalled `torch*` (`uv pip install --system -c /tmp/torch-pin.txt`), isolate `vllm`/`sglang` in Python 3.12 `/content/venvs/<owner>-<proj>`, use `jit-load`/`jit-save`, run 3s smoke test ([`references/env-setup.md`](references/env-setup.md)).
-3. **Launch**: Short (`<=10m`): `colab run --gpu L4 --timeout 600 script.py`. Long: `colab-sync push -s <sess> .` + `colab-sync launch -s <sess> run.sh --audit-file ./data_audit.json --sync-every 15 --sync-dst hf://...`.
+3. **Launch**: Short (`<=10m`): `colab run --gpu L4 --timeout 600 script.py`. Long: `colab-sync push -s <sess> .` + `colab-sync launch -s <sess> run.sh --audit-file ./data_audit.json --sync-every 15 --sync-dst hf://...` (auto-starts TFE `keepalive`). Web-adopted VM: `colab-sync keepalive start -s <sess>` and close browser tab.
 4. **30m Pull & Direct Patrol** ([`references/experiment-patrol.md`](references/experiment-patrol.md)):
    - `colab-sync pull -s <sess> --dest ./local_results/<task> [--analyze-cmd "<cmd>"] --update-board`
    - `colab-sync inspect -s <sess> [--packet --spec-file <yaml>] --update-board`

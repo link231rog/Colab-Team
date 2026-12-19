@@ -384,6 +384,416 @@ def cmd_auth_hf(args: argparse.Namespace) -> int:
     return 0
 
 
+_KEEPALIVE_TOK_MARKER = "COLAB_KA_TOK_JSON:"
+_KEEPALIVE_BASE_URL = "https://colab.research.google.com"
+_KEEPALIVE_LOG_MAX_BYTES = 512 * 1024
+_KEEPALIVE_STOP = False
+
+
+def _handle_keepalive_signal(_signum: int, _frame: Any) -> None:
+    global _KEEPALIVE_STOP
+    _KEEPALIVE_STOP = True
+
+
+def _fetch_account_access_token(account: str = "") -> tuple[str, float]:
+    """Fetch a fresh Gaia access token (and expiry ts) via google-colab-cli auth without printing secrets."""
+    acct = (account or "").strip().lower()
+    py = cb._resolve_colab_python()
+    if not py:
+        raise RuntimeError("google-colab-cli python runtime not found")
+    spec = cb.get_account_spec(acct) if acct else None
+    auth_mode = str((spec or {}).get("auth") or os.environ.get("COLAB_CLI_AUTH") or "oauth2").strip().lower()
+    env = cb.colab_env(account=acct)
+    code = (
+        "import datetime, json, warnings\n"
+        "from unittest.mock import patch\n"
+        "warnings.filterwarnings('ignore')\n"
+        "from google.auth import _cloud_sdk\n"
+        "from google.auth.transport.requests import Request\n"
+        "from colab_cli.auth import AuthProvider, get_credentials\n"
+        f"prov = AuthProvider.ADC if {auth_mode!r} == 'adc' else AuthProvider.OAUTH2\n"
+        "with patch.object(_cloud_sdk, 'get_project_id', return_value='colab-cli'):\n"
+        "    s = get_credentials(provider=prov)\n"
+        "c = s.credentials\n"
+        "if not c.token or not c.valid:\n"
+        "    c.refresh(Request())\n"
+        "exp = 0.0\n"
+        "if getattr(c, 'expiry', None) is not None:\n"
+        "    dt = c.expiry if c.expiry.tzinfo is not None else c.expiry.replace(tzinfo=datetime.timezone.utc)\n"
+        "    exp = float(dt.timestamp())\n"
+        f"print({_KEEPALIVE_TOK_MARKER!r} + json.dumps({{'token': c.token, 'exp': exp}}))\n"
+    )
+    r = subprocess.run([py, "-c", code], env=env, capture_output=True, text=True, timeout=40)
+    if r.returncode != 0:
+        raise RuntimeError(f"token fetch failed (rc={r.returncode}): {(r.stderr or r.stdout).strip()[:200]}")
+    for ln in reversed((r.stdout or "").splitlines()):
+        if ln.startswith(_KEEPALIVE_TOK_MARKER):
+            obj = json.loads(ln[len(_KEEPALIVE_TOK_MARKER):])
+            tok = str(obj.get("token") or "").strip()
+            if tok:
+                return tok, float(obj.get("exp") or 0.0)
+    raise RuntimeError("token fetch returned empty token")
+
+
+def _colab_ping_keepalive_http(endpoint: str, token: str, timeout: float = 10.0) -> tuple[bool, int | str, str]:
+    """Send official Colab Tunnel Frontend keep-alive ping (GET /tun/m/<ep>/keep-alive/)."""
+    url = f"{_KEEPALIVE_BASE_URL}/tun/m/{urllib.parse.quote(endpoint, safe='')}/keep-alive/?authuser=0"
+    req = urllib.request.Request(
+        url,
+        method="GET",
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/json",
+            "X-Colab-Client-Agent": "colab-cli",
+            "X-Colab-Tunnel": "Google",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            code = int(getattr(resp, "status", 200) or 200)
+            return (200 <= code < 300), code, "ok"
+    except urllib.error.HTTPError as exc:
+        body = ""
+        try:
+            body = exc.read().decode("utf-8", errors="ignore")[:180].strip()
+        except Exception:
+            pass
+        return False, int(exc.code), body or str(exc.reason)
+    except TimeoutError:
+        # Upstream Colab TFE records activity on arrival; read timeouts still count as success.
+        return True, "read_timeout", "tfe_accepted_timeout"
+    except urllib.error.URLError as exc:
+        if isinstance(exc.reason, TimeoutError):
+            return True, "read_timeout", "tfe_accepted_timeout"
+        return False, "net_err", str(exc.reason)[:160]
+    except Exception as exc:
+        return False, "err", str(exc)[:160]
+
+
+def _check_endpoint_in_assignments(endpoint: str, token: str, timeout: float = 10.0) -> bool | None:
+    """Return True if endpoint exists, False if confirmed gone (200 valid list), None on transient error."""
+    url = f"{_KEEPALIVE_BASE_URL}/tun/m/assignments?authuser=0"
+    req = urllib.request.Request(
+        url,
+        method="GET",
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/json",
+            "X-Colab-Client-Agent": "colab-cli",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace").lstrip()
+    except Exception:
+        return None
+    if raw.startswith(")]}'"):
+        nl = raw.find("\n")
+        raw = raw[nl + 1:] if nl >= 0 else raw[4:]
+    try:
+        data = json.loads(raw)
+        items = data.get("assignments")
+        if not isinstance(items, list):
+            return None
+        return any(str(a.get("endpoint") or "").strip() == endpoint for a in items if isinstance(a, dict))
+    except Exception:
+        return None
+
+
+def _ka_log(log_path: Path, msg: str) -> None:
+    try:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        if log_path.exists() and log_path.stat().st_size > _KEEPALIVE_LOG_MAX_BYTES:
+            tail = log_path.read_text(encoding="utf-8", errors="ignore").splitlines()[-50:]
+            log_path.write_text("\n".join(tail) + "\n", encoding="utf-8")
+        ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        with log_path.open("a", encoding="utf-8") as fh:
+            fh.write(f"{ts} {msg}\n")
+    except OSError:
+        pass
+
+
+def _resolve_keepalive_target(sess: str, endpoint: str = "", account: str = "") -> tuple[str, str, str]:
+    s = str(sess or "").strip()
+    ep = str(endpoint or "").strip()
+    acct = _resolve_sess_acct(s, account=account) if s else str(account or "").strip().lower()
+    if not ep and s:
+        ep = cb.resolve_endpoint(s, account=acct)
+    return s, ep, acct
+
+
+def _start_keepalive_daemon(
+    sess: str,
+    *,
+    endpoint: str = "",
+    account: str = "",
+    interval_sec: float = 60.0,
+    wait_sec: float = 10.0,
+) -> tuple[int, str]:
+    s, ep, acct = _resolve_keepalive_target(sess, endpoint=endpoint, account=account)
+    if cb.is_gcp_endpoint(ep) or (s and cb.resolve_gcp_target(s) is not None):
+        return 0, f"KEEPALIVE_SKIPPED {s or ep} (GCP target has no 90m Colab idle timeout)"
+    if not ep:
+        return 2, f"ERROR: cannot resolve Colab endpoint for '{s}'; run `colab sessions` first or pass --endpoint"
+    st_path = cb.keepalive_state_path(session=s, endpoint=ep)
+    if st_path.is_file():
+        try:
+            cur = json.loads(st_path.read_text(encoding="utf-8"))
+            cur_pid = int(cur.get("pid") or 0)
+            if cur_pid > 0 and cb._pid_is_keepalive(cur_pid):
+                return 0, f"KEEPALIVE_ALREADY_RUNNING pid={cur_pid} sess={s or '?'} ep={ep} status={cur.get('last_status', '?')}"
+        except Exception:
+            pass
+    st_path.parent.mkdir(parents=True, exist_ok=True)
+    log_path = st_path.with_suffix(".log")
+    cmd = [
+        sys.executable,
+        str(Path(__file__).resolve()),
+        "keepalive",
+        "run",
+        "--endpoint",
+        ep,
+        "--interval",
+        f"{max(15.0, float(interval_sec)):g}",
+    ]
+    if s:
+        cmd.extend(["-s", s])
+    if acct:
+        cmd.extend(["--account", acct])
+    if log_path.exists() and log_path.stat().st_size > _KEEPALIVE_LOG_MAX_BYTES:
+        log_path.write_text("", encoding="utf-8")
+    with open(log_path, "ab") as lf:
+        proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=lf, stderr=lf, start_new_session=True)
+    if wait_sec <= 0:
+        return 0, f"KEEPALIVE_STARTED pid={proc.pid} sess={s or '?'} ep={ep} log={log_path}"
+    deadline = time.time() + wait_sec
+    while time.time() < deadline:
+        if proc.poll() is not None:
+            tail = log_path.read_text(encoding="utf-8", errors="ignore").strip().splitlines()[-1:] if log_path.exists() else []
+            return proc.returncode or 1, f"ERROR: keepalive exited early (rc={proc.returncode}): {''.join(tail)}"
+        if st_path.is_file():
+            try:
+                cur = json.loads(st_path.read_text(encoding="utf-8"))
+                if int(cur.get("pid") or 0) == proc.pid and (int(cur.get("pings_ok") or 0) > 0 or int(cur.get("pings_err") or 0) > 0):
+                    return 0, f"KEEPALIVE_STARTED pid={proc.pid} sess={s or '?'} ep={ep} first={cur.get('last_status')} log={log_path}"
+            except Exception:
+                pass
+        time.sleep(0.25)
+    return 0, f"KEEPALIVE_STARTED pid={proc.pid} sess={s or '?'} ep={ep} first=pending log={log_path}"
+
+
+def _run_keepalive_loop(
+    sess: str,
+    endpoint: str,
+    *,
+    account: str = "",
+    interval_sec: float = 60.0,
+    max_pings: int = 0,
+) -> int:
+    global _KEEPALIVE_STOP
+    _KEEPALIVE_STOP = False
+    signal.signal(signal.SIGTERM, _handle_keepalive_signal)
+    signal.signal(signal.SIGINT, _handle_keepalive_signal)
+    st_path = cb.keepalive_state_path(session=sess, endpoint=endpoint)
+    log_path = st_path.with_suffix(".log")
+    interval = max(15.0, float(interval_sec))
+    tok, tok_exp = "", 0.0
+    state: dict[str, Any] = {
+        "pid": os.getpid(),
+        "session": sess,
+        "endpoint": endpoint,
+        "account": account,
+        "interval_sec": interval,
+        "started_at": time.time(),
+        "last_ok_at": 0.0,
+        "last_ping_at": 0.0,
+        "last_status": "starting",
+        "last_error": "",
+        "pings_ok": 0,
+        "pings_err": 0,
+    }
+    cb._atomic_write_json(st_path, state, file_mode=0o600, prefix=".ka_")
+    _ka_log(log_path, f"START sess={sess or '?'} ep={endpoint} acct={account or 'default'} interval={interval:g}s")
+
+    def _save() -> None:
+        cb._atomic_write_json(st_path, state, file_mode=0o600, prefix=".ka_")
+
+    def _owned() -> bool:
+        try:
+            cur = json.loads(st_path.read_text(encoding="utf-8"))
+            return int(cur.get("pid") or 0) == os.getpid()
+        except Exception:
+            return False
+
+    ping_num = 0
+    consec_err = 0
+    while not _KEEPALIVE_STOP:
+        if ping_num > 0 and not _owned():
+            _ka_log(log_path, f"STOP_REPLACED ep={endpoint}")
+            return 0
+        now = time.time()
+        if not tok or (tok_exp > 0 and tok_exp - now < 300.0):
+            try:
+                tok, tok_exp = _fetch_account_access_token(account=account)
+            except Exception as exc:
+                consec_err += 1
+                state.update(last_ping_at=now, last_status="auth_err", last_error=str(exc)[:180], pings_err=int(state["pings_err"]) + 1)
+                _save()
+                _ka_log(log_path, f"AUTH_ERR ep={endpoint} err={state['last_error']}")
+                if max_pings > 0 and ping_num + 1 >= max_pings:
+                    return 1
+                ping_num += 1
+                end_w = time.time() + min(interval, 30.0)
+                while not _KEEPALIVE_STOP and time.time() < end_w:
+                    time.sleep(0.5)
+                continue
+
+        ok, code, detail = _colab_ping_keepalive_http(endpoint, tok)
+        if not ok and code == 401:
+            try:
+                tok, tok_exp = _fetch_account_access_token(account=account)
+                ok, code, detail = _colab_ping_keepalive_http(endpoint, tok)
+            except Exception as exc:
+                detail = f"refresh failed: {exc}"[:180]
+
+        ping_num += 1
+        now = time.time()
+        state["last_ping_at"] = now
+        if ok:
+            consec_err = 0
+            state.update(last_ok_at=now, last_status=f"ok:{code}", last_error="", pings_ok=int(state["pings_ok"]) + 1)
+            if ping_num == 1 or ping_num % 30 == 0:
+                _ka_log(log_path, f"PING_OK n={ping_num} code={code} ep={endpoint}")
+        else:
+            consec_err += 1
+            state.update(last_status=f"err:{code}", last_error=detail[:180], pings_err=int(state["pings_err"]) + 1)
+            _ka_log(log_path, f"PING_ERR n={ping_num} code={code} ep={endpoint} detail={state['last_error']}")
+            if code == 403:
+                state["last_status"] = "fatal_403"
+                _save()
+                return 2
+            if code in (404, 410):
+                state["last_status"] = "stopped_gone"
+                _save()
+                with contextlib_suppress_subprocess():
+                    st_path.unlink(missing_ok=True)
+                return 0
+
+        if (ping_num % 10 == 0 or consec_err >= 3) and tok:
+            present = _check_endpoint_in_assignments(endpoint, tok)
+            if present is False:
+                _ka_log(log_path, f"STOP_GONE ep={endpoint} (absent from assignments)")
+                state["last_status"] = "stopped_gone"
+                _save()
+                with contextlib_suppress_subprocess():
+                    st_path.unlink(missing_ok=True)
+                return 0
+
+        _save()
+        if max_pings > 0 and ping_num >= max_pings:
+            return 0 if ok else 1
+        end_wait = time.time() + interval
+        while not _KEEPALIVE_STOP and time.time() < end_wait:
+            time.sleep(min(0.5, max(0.05, end_wait - time.time())))
+
+    state["last_status"] = "stopped"
+    _save()
+    _ka_log(log_path, f"STOP_SIGNAL ep={endpoint}")
+    return 0
+
+
+def cmd_keepalive(args: argparse.Namespace) -> int:
+    action = str(getattr(args, "ka_cmd", "status") or "status")
+    sess = str(getattr(args, "session", "") or "").strip()
+    ep = str(getattr(args, "endpoint", "") or "").strip()
+    acct = str(getattr(args, "account", "") or "").strip().lower()
+    if sess and action != "status":
+        sess = _check_session_owner(sess, allow_team=bool(getattr(args, "allow_team", False)), account=acct)
+
+    if action == "once":
+        s, ep, acct = _resolve_keepalive_target(sess, endpoint=ep, account=acct)
+        if cb.is_gcp_endpoint(ep) or (s and cb.resolve_gcp_target(s) is not None):
+            print(f"KEEPALIVE_SKIPPED {s or ep} (GCP target)")
+            return 0
+        if not ep:
+            print(f"ERROR: cannot resolve endpoint for '{s}'; run `colab sessions` or pass --endpoint", file=sys.stderr)
+            return 2
+        tok, _ = _fetch_account_access_token(account=acct)
+        ok, code, detail = _colab_ping_keepalive_http(ep, tok)
+        if not ok:
+            print(f"KEEPALIVE_ERR sess={s or '?'} ep={ep} code={code} detail={detail}", file=sys.stderr)
+            return 2 if code == 403 else 1
+        print(f"KEEPALIVE_OK sess={s or '?'} ep={ep} acct={acct or 'default'} code={code}")
+        return 0
+
+    if action == "start":
+        wait_s = 0.0 if getattr(args, "no_wait", False) else float(getattr(args, "wait_sec", 10.0))
+        rc, msg = _start_keepalive_daemon(sess, endpoint=ep, account=acct, interval_sec=float(args.interval), wait_sec=wait_s)
+        print(msg, file=(sys.stderr if rc != 0 else sys.stdout))
+        return rc
+
+    if action == "run":
+        s, ep, acct = _resolve_keepalive_target(sess, endpoint=ep, account=acct)
+        if not ep:
+            print("ERROR: keepalive run requires --endpoint or resolvable -s <session>", file=sys.stderr)
+            return 2
+        return _run_keepalive_loop(s, ep, account=acct, interval_sec=float(args.interval), max_pings=int(getattr(args, "max_pings", 0) or 0))
+
+    if action == "stop":
+        if getattr(args, "all", False):
+            kdir = cb.keepalive_dir()
+            cnt = 0
+            if kdir.is_dir():
+                for p in list(kdir.glob("*.json")):
+                    try:
+                        rec = json.loads(p.read_text(encoding="utf-8"))
+                        if cb.stop_keepalive_daemon(session=str(rec.get("session") or ""), endpoint=str(rec.get("endpoint") or "")):
+                            cnt += 1
+                    except Exception:
+                        pass
+            print(f"KEEPALIVE_STOPPED count={cnt}")
+            return 0
+        stopped = cb.stop_keepalive_daemon(session=sess, endpoint=ep)
+        print(f"KEEPALIVE_STOPPED target={sess or ep} stopped={stopped}")
+        return 0
+
+    # status
+    kdir = cb.keepalive_dir()
+    rows: list[dict[str, Any]] = []
+    now = time.time()
+    if kdir.is_dir():
+        for p in sorted(kdir.glob("*.json")):
+            try:
+                rec = json.loads(p.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            if not isinstance(rec, dict):
+                continue
+            if sess and rec.get("session") != sess:
+                continue
+            if ep and rec.get("endpoint") != ep:
+                continue
+            pid = int(rec.get("pid") or 0)
+            alive = cb._pid_is_keepalive(pid)
+            last_ok = float(rec.get("last_ok_at") or 0.0)
+            rows.append({**rec, "alive": alive, "last_ok_age_s": round(now - last_ok, 1) if last_ok > 0 else None})
+    if getattr(args, "json", False):
+        print(json.dumps(rows, ensure_ascii=False, indent=2))
+        return 0
+    if not rows:
+        print("KEEPALIVE (none)")
+        return 0
+    for r in rows:
+        age_s = f"{r['last_ok_age_s']:.0f}s ago" if r.get("last_ok_age_s") is not None else "never"
+        err_s = f" err={r['last_error']}" if r.get("last_error") else ""
+        print(
+            f"  {'ALIVE' if r['alive'] else 'DEAD ':5s} pid={r.get('pid', 0):<6} sess={r.get('session') or '?':24s} "
+            f"acct={r.get('account') or 'default':8s} ep={r.get('endpoint') or '?'} | "
+            f"status={r.get('last_status', '?')} ok={r.get('pings_ok', 0)} fail={r.get('pings_err', 0)} last_ok={age_s}{err_s}"
+        )
+    return 0
+
+
 def _load_session_meta(sess: str, *, sessions_file: Path | None = None, account: str = "") -> dict[str, str]:
     """Return {url, token, token_expires_at, endpoint} from owning account sessions.json for `sess`."""
     acct = _resolve_sess_acct(sess, account=account)
@@ -1372,6 +1782,19 @@ def cmd_launch(args: argparse.Namespace) -> int:
             f"for <=30m runs flush outputs via `colab-sync watch-sync -s {sess} --src {remote_dir} --dst hf://buckets/<ns>/<bucket>/{sess} --once` before stopping.",
             file=sys.stderr,
         )
+    if (
+        not bool(getattr(args, "no_keepalive", False))
+        and os.environ.get("COLAB_TEAM_NO_KEEPALIVE") != "1"
+        and os.environ.get("COLAB_BOARD_SKIP_LIVE_CHECK") != "1"
+        and cb.resolve_gcp_target(sess) is None
+    ):
+        local_ep = cb.lookup_local_endpoint(sess, account=acct)
+        if local_ep:
+            ka_rc, ka_msg = _start_keepalive_daemon(sess, endpoint=local_ep, account=acct, wait_sec=0.0)
+            if ka_rc == 0:
+                print(ka_msg)
+            else:
+                print(f"WARNING: keepalive auto-start failed: {ka_msg}", file=sys.stderr)
     return 0
 
 
@@ -6714,6 +7137,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_launch.add_argument("--sync-exclude", action="append", default=[], help="Extra exclude glob for companion watch-sync")
     p_launch.add_argument("--audit-file", default="", help="Optional local data_audit.json gate; blocks launch (rc=2) if verdict is FAIL")
     p_launch.add_argument("--no-hf-auth", action="store_true", help="Disable automatic stdin injection of local HF token into ~/.cache/huggingface/token")
+    p_launch.add_argument("--no-keepalive", action="store_true", help="Skip auto-starting the TFE /keep-alive/ daemon after launch")
     p_launch.add_argument("script_args", nargs="*", help="Optional args passed to script (prefix flag args with --)")
     p_launch.set_defaults(func=cmd_launch)
 
@@ -6942,6 +7366,27 @@ def build_parser() -> argparse.ArgumentParser:
     p_aud.add_argument("--allow-team", action="store_true", help="Allow auditing on a teammate session on shared boards")
     p_aud.add_argument("--json", action="store_true", help="Emit structured JSON report + evaluation")
     p_aud.set_defaults(func=cmd_audit_data)
+
+    p_ka = sub.add_parser("keepalive", help="Manage official Colab TFE /keep-alive/ daemon (prevents 90m idle pruning on web/detached VMs)")
+    sub_ka = p_ka.add_subparsers(dest="ka_cmd", required=True)
+    for nm, hlp in (("start", "Start detached TFE keep-alive daemon"), ("run", "Run TFE keep-alive loop in foreground"), ("once", "Send a single live TFE keep-alive ping"), ("status", "Show keep-alive daemon status"), ("stop", "Stop keep-alive daemon")):
+        sp_k = sub_ka.add_parser(nm, help=hlp)
+        sp_k.add_argument("-s", "--session", default="", help="Target Colab session name")
+        sp_k.add_argument("--endpoint", default="", help="Explicit Colab endpoint ID")
+        sp_k.add_argument("--account", default="", help="Override owning Colab account")
+        sp_k.add_argument("--allow-team", action="store_true", help="Allow targeting teammate session on shared boards")
+        if nm in ("start", "run"):
+            sp_k.add_argument("--interval", type=float, default=60.0, help="Ping interval seconds (default: 60)")
+        if nm == "start":
+            sp_k.add_argument("--no-wait", action="store_true", help="Return immediately without waiting for first ping")
+            sp_k.add_argument("--wait-sec", type=float, default=10.0, help="Seconds to wait for first ping status (default: 10)")
+        if nm == "run":
+            sp_k.add_argument("--max-pings", type=int, default=0, help="Stop after N pings (0=run until stopped/gone)")
+        if nm == "stop":
+            sp_k.add_argument("--all", action="store_true", help="Stop all running keep-alive daemons")
+        if nm == "status":
+            sp_k.add_argument("--json", action="store_true", help="Emit JSON list")
+        sp_k.set_defaults(func=cmd_keepalive)
 
     for sp_cmd in (p_push, p_launch, p_ws, p_ahf, p_exec, p_pre, p_jk, p_js, p_jl, p_svm, p_ins, p_pull, p_aud):
         sp_cmd.add_argument("--account", default="", help="Override owning Colab account (auto-resolved from session if omitted)")

@@ -77,6 +77,8 @@ colab-sync audit-data ./data/train.jsonl --eval-dataset ./data/eval.jsonl --out 
 colab-sync push -s alice-sft-g4 .                          # 零 xattr、默认排除 data/ 且限 20 MiB
 colab-sync launch -s alice-sft-g4 ./scripts/setup_run.sh --audit-file ./data_audit.json \
   --sync-every 15 --sync-src /content/alice-sft/runs --sync-dst hf://buckets/org/bucket/alice-sft/runs
+colab-sync keepalive start -s alice-sft-g4                 # 网页接管/后台任务官方 TFE /keep-alive/ 保活守护（接管后关闭浏览器标签页）
+colab-sync keepalive status                                # 查看保活守护 PID 与最近心跳时间
 colab-sync inspect -s alice-sft-g4 --local-spec ./patrol_spec.json --update-board --save-report ./patrol.json
 colab-sync inspect -s alice-sft-g4 --packet --spec-file ./configs/exp.yaml   # 边界首件红队审计 5 项原始证据包
 colab-sync pull -s alice-sft-g4 --dest ./local_results/alice-sft [--analyze-cmd "..."]  # 每 30m 0-CU 增量拉取回本地实测+异常诊断

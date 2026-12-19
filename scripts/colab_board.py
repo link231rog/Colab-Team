@@ -364,6 +364,68 @@ def sync_cache_path(bp: Path | None = None) -> Path:
     return (bp or board_path()).parent / "sync_status.json"
 
 
+def keepalive_dir(bp: Path | None = None) -> Path:
+    env_p = os.environ.get("COLAB_KEEPALIVE_DIR", "").strip()
+    if env_p:
+        return Path(env_p).expanduser()
+    return (bp or board_path()).parent / "keepalive"
+
+
+def keepalive_state_path(session: str = "", endpoint: str = "", bp: Path | None = None) -> Path:
+    raw = str(endpoint or session or "unknown").strip()
+    safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", raw).strip("._-") or "unknown"
+    return keepalive_dir(bp) / f"{safe}.json"
+
+
+def _pid_is_keepalive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    proc_cmd = Path(f"/proc/{pid}/cmdline")
+    if proc_cmd.is_file():
+        with contextlib.suppress(OSError):
+            cmd = proc_cmd.read_bytes().decode("utf-8", errors="ignore").replace("\x00", " ")
+            return "keepalive" in cmd
+    try:
+        r = subprocess.run(["ps", "-p", str(pid), "-o", "command="], capture_output=True, text=True, timeout=5)
+        return r.returncode == 0 and "keepalive" in (r.stdout or "")
+    except Exception:
+        return False
+
+
+def stop_keepalive_daemon(session: str = "", endpoint: str = "", *, bp: Path | None = None) -> bool:
+    """Stop any local TFE keep-alive daemon matching `endpoint` or `session` (safe PID identity check)."""
+    kdir = keepalive_dir(bp)
+    if not kdir.is_dir():
+        return False
+    stopped = False
+    target_ep = str(endpoint or "").strip()
+    target_sess = str(session or "").strip()
+    for p in list(kdir.glob("*.json")):
+        try:
+            rec = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(rec, dict):
+            continue
+        r_ep = str(rec.get("endpoint") or "").strip()
+        r_sess = str(rec.get("session") or "").strip()
+        matched = (target_ep and r_ep == target_ep) or (target_sess and r_sess == target_sess)
+        if not matched:
+            continue
+        pid = int(rec.get("pid") or 0)
+        if pid > 0 and pid != os.getpid() and _pid_is_keepalive(pid):
+            with contextlib.suppress(OSError):
+                os.kill(pid, 15)  # SIGTERM
+                stopped = True
+        with contextlib.suppress(OSError):
+            p.unlink(missing_ok=True)
+    return stopped
+
+
 GCP_GPU_CATALOG: dict[str, dict[str, Any]] = {
     "G4": {"gpu": "G4", "machine_type": "g4-standard-48", "accelerator_type": "", "accelerator_count": 0, "vram_mib": 96000, "hourly_usd_spot": 1.60, "hourly_usd_ondemand": 4.00},
     "A100": {"gpu": "A100", "machine_type": "a2-highgpu-1g", "accelerator_type": "", "accelerator_count": 0, "vram_mib": 40960, "hourly_usd_spot": 1.10, "hourly_usd_ondemand": 3.67},
@@ -1503,6 +1565,9 @@ def mark_sync_ended(
     now: float | None = None,
 ) -> None:
     ts = now if now is not None else now_ts()
+    if reason in ("stopped", "reclaimed"):
+        with contextlib.suppress(Exception):
+            stop_keepalive_daemon(session=session, endpoint=endpoint)
     try:
         with _locked_sync_cache(write=True, cache_path=cache_path) as data:
             entries = data.setdefault("entries", {})

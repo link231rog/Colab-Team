@@ -19,6 +19,7 @@ Reuses own session / `colab-board claim` first; checks `usage` + `--max-active 2
 - **Multi-account default**: `--account-policy parallel` probes all ready accounts simultaneously with `<task>-<abbr>-<pool>`, auto-hands off multi-win extras warm (`handoff_extra_session`, 5m TTL) or stops immediately if unwaited (`balanced|order`, `--account`, `--accounts` also supported).
 - **No `G4 -> A100` fallback**: Mixing `g4,a100` errors cleanly; `--pools a100` auto-sets `min_vram=38000`.
 - **Companion L4**: `--dev-l4` opens `<task>-dev` while waiting (needs `>=2` free slots; auto-stops on grab/exit unless `--keep-dev-l4`).
+- **TFE Keep-Alive (adopted web / detached VMs)**: `google-colab-cli 0.8.0` omits keep-alive pings; `colab-sync launch` auto-starts `colab-sync keepalive` (`GET /tun/m/<ep>/keep-alive/` with `X-Colab-Tunnel: Google`, auto-exits on `SAFE_TO_STOP` or missing assignment). For web-created VMs, run `colab-sync keepalive start -s <sess>` and close the browser tab (`status` / `once` / `stop [--all]`).
 
 ```bash
 colab-grab alice-sft --max-min 120 --eta-min 90 &            # G4-only multi-account parallel
